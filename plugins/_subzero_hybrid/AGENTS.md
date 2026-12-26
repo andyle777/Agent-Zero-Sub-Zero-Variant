@@ -23,6 +23,10 @@
   append-only rotation archive SZ-4, prompt-form pattern
   annotations SZ-5), plan building, gated execution, the
   subordinate leaf executor, and the Stage 3 repair wiring.
+  It also owns the NemoClaw pattern set landed 26 Dec 2026:
+  the declared trust tiers (`TRUST_TIERS`), the config plan
+  step (`plan_config_change`) and journal trace mining
+  (`mine_journal`).
 - `hooks.py` routes both config hook directions through
   `engine.normalize_config`.
 - `extensions/python/tool_execute_before/` owns the advisory
@@ -55,6 +59,16 @@
   attempt with its signal, and preserves the original
   failed attempt. It must never write under
   `plugins/_tool_access/`.
+- `plan_config_change` is a report, never a save path: it
+  diffs normalized configs, surfaces normalization
+  adjustments and trust-tier violations, and reports the
+  repair flag's state — repair is wired behind
+  `repair_enabled` (SZ-2) and defaults off, so a proposed
+  `repair_enabled: true` is a policy-owned surface change,
+  not a claim on a non-existent capability. It writes
+  nothing. `mine_journal` findings are candidate eval
+  cases for the plugin tests — proposals with
+  denominators, adopted only by a human adding a test.
 - Journal entries are never dropped: rotation moves them
   to the append-only archive (SZ-4), and an annotation
   with no stated expectation records outcome `unstated`,

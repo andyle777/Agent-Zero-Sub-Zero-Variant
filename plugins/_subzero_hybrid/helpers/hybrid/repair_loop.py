@@ -7,9 +7,13 @@ IrohRedux JS organ is opt-in here — diagnose() only traces
 JavaScript when handed an existing IrohRedux CLI path
 (Agent Zero deployments are not assumed to carry Samus's
 engine), while Python diagnosis (ast + pyflakes when present)
-always runs. The cycle engine itself is unchanged. This
-module is NOT wired to any tool in this pass: gated repair is
-rollout stage 3 (see the plugin README).
+always runs. The cycle engine itself is unchanged. Wiring
+history: R&D pass 1 landed the engine unwired (rollout
+stage 3); the synthesis pass (SZ-2) wired it —
+engine.run_repair_if_triggered runs the cycle behind
+repair_enabled (default off), offered every tool result by
+the tool_execute_after extension and triggered only on
+external failure signals (see the plugin README).
 
 The loop the Sub-Zero campaign ran by hand — scan, diagnose,
 patch, re-scan, test — turned into an engine:

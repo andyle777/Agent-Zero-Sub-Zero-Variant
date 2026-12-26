@@ -58,6 +58,43 @@ the agent's paths entirely — the plugin is inert when
 disabled, and with default config it changes no execution
 behaviour (stage 1 journals only).
 
+## NemoClaw patterns (Stage-1 port, 26 Dec 2026)
+
+Four patterns from NVIDIA's NemoClaw, fitted to what this
+plugin already had — principles only, no upstream code:
+
+- **Desired-state config** — already native here:
+  `default_config.yaml` declares the defaults and
+  `normalize_config` reconciles any scoped config against
+  them with coercion and clamps.
+- **Plan-before-apply** — `engine.plan_config_change` diffs a
+  proposed config against the current one *after* both sides
+  are normalized, so the operator sees the effective change —
+  including values normalization would clamp, coerce away, or
+  drop outright as unknown/malformed (reported as adjustments)
+  — before anything is saved. It is a report; it writes
+  nothing.
+- **Trust tiers** — `engine.TRUST_TIERS` declares the
+  boundary each surface lives under: `advisory` (journals
+  only), `gated` (executes only through `call_subordinate`),
+  `flag-gated` (the repair engine — wired behind
+  `repair_enabled`, SZ-2, default off), and `policy-owned`
+  (`_tool_access`, never written here). The plan step checks
+  a proposed config against the tiers and reports the repair
+  flag's state (wired, enabled, default) instead of silently
+  saving.
+- **Trace → eval loop** — `engine.mine_journal` mines the
+  foresight journal (this plugin's trace store) for recurring
+  low-score and pruned shapes and returns candidate eval
+  findings with denominators. Tree runs record their branch
+  entries (foresight / pruned) onto the same journal via
+  `engine.record_tree_journal`, so the pruned family is
+  minable from it too. Adoption is a human adding a
+  test case; nothing self-modifies. The held-out gate for
+  plugin changes stays the verification rule in this
+  plugin's AGENTS.md: plugin tests plus the tool-policy
+  suites, then the full suite.
+
 ## Composition with the Sub-Zero campaign fixes
 
 - **Policy stays the only choke point.** The foresight
@@ -97,7 +134,7 @@ behaviour (stage 1 journals only).
 plugin.yaml / default_config.yaml / hooks.py   manifest, defaults, config normalization
 helpers/hybrid/rlm.py            recursive task tree (ported engine)
 helpers/hybrid/efficiency.py     RunLedger accounting (ported)
-helpers/hybrid/repair_loop.py    repair cycle engine (ported; stage 3, unwired)
+helpers/hybrid/repair_loop.py    repair cycle engine (wired behind repair_enabled, SZ-2)
 helpers/hybrid/foresight.py      deterministic decomposer + rankers
 helpers/hybrid/engine.py         config, journal (+ archive/outcomes), plan/gated wiring, repair wiring
 tools/subzero_plan.py            the plan/execute tool

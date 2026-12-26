@@ -41,6 +41,8 @@ class SubzeroPlanTool(Tool):
 
         if not config["gated_decomposition"]:
             outcome = engine.build_plan(task, config, mode=mode)
+            engine.record_tree_journal(
+                self.agent, outcome.get("journal"), config)
             return Response(message=engine.render_plan(outcome),
                             break_loop=False)
 
@@ -62,5 +64,7 @@ class SubzeroPlanTool(Tool):
         outcome = await asyncio.to_thread(
             engine.run_gated, task, config, executor, mode
         )
+        engine.record_tree_journal(
+            self.agent, outcome.get("journal"), config)
         return Response(message=engine.render_plan(outcome),
                         break_loop=False)

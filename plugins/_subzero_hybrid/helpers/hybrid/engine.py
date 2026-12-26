@@ -149,6 +149,244 @@ def get_config(agent=None):
     return normalize_config(plugins.get_plugin_config(PLUGIN_NAME, agent=agent))
 
 
+# --------------------------------- desired state, plan, trust tiers
+#
+# NemoClaw patterns, landed by the Stage-1 port (26 Dec 2026) and
+# fitted to this plugin's existing shapes — principles only, no
+# upstream code. The plugin already had desired-state config
+# (default_config.yaml + normalize_config above); what it lacked
+# was the rest of the loop around it:
+#
+#   plan-before-apply — plan_config_change() diffs a proposed
+#     config against the current one AFTER normalization on both
+#     sides, so the operator sees the change that would actually
+#     take effect (including the values normalization would clamp
+#     or coerce away) before anything is saved. It is a report:
+#     it writes nothing and changes no behaviour.
+#   trust tiers — TRUST_TIERS declares, per surface, what the
+#     hybrid layer may do there. The tiers name the boundaries
+#     the README and the rollout stages already enforce in prose;
+#     declaring them as data lets the plan step check a proposed
+#     config against them and report the state of the surfaces
+#     it governs (see the repair flag state in the plan below).
+#   trace -> eval — mine_journal() mines the per-agent foresight
+#     journal (this plugin's trace store) for recurring failure
+#     shapes and returns them as candidate eval findings with
+#     denominators. The store holds both the advisory
+#     annotations and the branch entries (foresight / pruned)
+#     that record_tree_journal() records from decomposition
+#     runs, so both pattern families are minable from the one
+#     journal. Findings are proposals: adopting one means a
+#     human adds a case to the plugin tests, never an automatic
+#     change — the same propose-then-approve split as the plan.
+
+TRUST_TIERS = {
+    "advisory": {
+        "surfaces": ("foresight extension", "subzero_plan advisory path"),
+        "rule": "journals and returns data only; never mutates tool "
+                "arguments, never an allow/deny input",
+    },
+    "gated": {
+        "surfaces": ("subzero_plan gated path",),
+        "rule": "executes only behind gated_decomposition, and only "
+                "through call_subordinate so the superior-policy "
+                "intersection covers every leaf",
+    },
+    "flag-gated": {
+        "surfaces": ("repair cycle engine",),
+        "rule": "wired behind repair_enabled (synthesis SZ-2) and "
+                "defaults off; triggers only on an external signal, "
+                "never on the model's own assessment; enabling it "
+                "is an operator config change the plan reports, "
+                "not a capability claim",
+    },
+    "policy-owned": {
+        "surfaces": ("tool policy (_tool_access)",),
+        "rule": "owned by the tool-policy plugin; this plugin never "
+                "writes there and foresight never feeds its decisions",
+    },
+}
+
+
+def tier_for_surface(surface):
+    """The trust tier a named surface belongs to, or None."""
+    for tier, spec in TRUST_TIERS.items():
+        if surface in spec["surfaces"]:
+            return tier
+    return None
+
+
+def _flatten(config, prefix=""):
+    flat = {}
+    for key, value in config.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict):
+            flat.update(_flatten(value, prefix=name + "."))
+        else:
+            flat[name] = value
+    return flat
+
+
+def plan_config_change(current_raw, proposed_raw):
+    """Plan a config change: normalize both sides and report the
+    effective diff before anything is applied.
+
+    Returns a dict with:
+      changes    — [{field, from, to}] over normalized values;
+      adjustments — [{field, raw, effective}] where the proposed
+        raw value would not survive normalization (clamped,
+        coerced, or unknown-mode fallback): the part of the plan
+        an operator most needs to see, because it is where a
+        saved config silently stops meaning what was typed. A
+        proposed field with no counterpart in the normalized
+        config at all — an unknown key, or a malformed value
+        whose structure normalization replaced with defaults —
+        is reported here too, with effective None: the part of
+        the proposal that would be dropped entirely;
+      violations — trust-tier violations in the proposed config.
+        None are currently defined. repair_enabled true is NOT
+        one: repair is wired behind that flag (synthesis SZ-2,
+        canonical per Andy's ruling 27 Dec 2026) and defaults
+        off, so enabling it claims no non-existent capability —
+        the plan reports the flag's state under "repair"
+        instead. Violations are reported, never enforced here —
+        config saving stays the framework's, and this plan is
+        data;
+      repair     — the repair flag's state: {wired, enabled,
+        default}. wired is True (SZ-2: engine.run_repair_if_
+        triggered, called by the tool_execute_after extension);
+        enabled is the proposed config's effective
+        repair_enabled; default is the bundled default (False);
+      summary    — one line, counts with denominators.
+    """
+    current = _flatten(normalize_config(current_raw))
+    proposed_config = normalize_config(proposed_raw)
+    proposed = _flatten(proposed_config)
+    proposed_raw_flat = _flatten(
+        proposed_raw if isinstance(proposed_raw, dict) else {})
+
+    changes = [
+        {"field": field, "from": current.get(field),
+         "to": proposed.get(field)}
+        for field in sorted(set(current) | set(proposed))
+        if current.get(field) != proposed.get(field)
+    ]
+    adjustments = [
+        {"field": field, "raw": proposed_raw_flat[field],
+         "effective": proposed.get(field)}
+        for field in sorted(proposed_raw_flat)
+        if field in proposed
+        and proposed_raw_flat[field] != proposed[field]
+    ]
+    # Fields normalization dropped outright (unknown key, or a
+    # malformed value — e.g. budgets as a scalar — whose leaves
+    # never made it into the normalized config) are adjustments
+    # too: without this pass a typo'd key would appear in no
+    # change, no adjustment and no violation, and the saved
+    # config would silently revert that field to defaults.
+    adjustments += [
+        {"field": field, "raw": proposed_raw_flat[field],
+         "effective": None}
+        for field in sorted(proposed_raw_flat)
+        if field not in proposed
+    ]
+    adjustments.sort(key=lambda item: item["field"])
+    violations = []
+    repair = {
+        "wired": True,
+        "enabled": bool(proposed_config.get("repair_enabled")),
+        "default": bool(DEFAULT_CONFIG["repair_enabled"]),
+    }
+    summary = (
+        f"config plan: {len(changes)} change(s), "
+        f"{len(adjustments)} normalization adjustment(s), "
+        f"{len(violations)} trust-tier violation(s) "
+        f"over {len(proposed)} effective fields compared")
+    return {
+        "changes": changes,
+        "adjustments": adjustments,
+        "violations": violations,
+        "repair": repair,
+        "summary": summary,
+    }
+
+
+def mine_journal(journal, min_occurrences=2, low_score_below=None):
+    """Mine a foresight journal for recurring failure shapes and
+    return candidate eval findings: [{pattern, key, count,
+    entries}] where entries is the denominator (journal entries
+    examined). Two pattern families: repeated low-score foresight
+    annotations for one tool, and repeated pruned branches for
+    one task text. Findings at or over min_occurrences are
+    candidates for the plugin test suite; adopting one is a
+    human decision, exactly as in CR-2's authorship step.
+    min_occurrences is the "recurring" bar and must be a
+    positive integer — anything else raises ValueError rather
+    than quietly returning every observed pattern. A boolean
+    score is a flag, not a measurement, and never counts as a
+    low score."""
+    if isinstance(min_occurrences, bool) \
+            or not isinstance(min_occurrences, int) \
+            or min_occurrences < 1:
+        raise ValueError(
+            "min_occurrences must be a positive integer, "
+            f"got {min_occurrences!r}")
+    threshold = DEFAULT_CONFIG["prune_threshold"] \
+        if low_score_below is None else low_score_below
+    counts = {}
+    for entry in journal or []:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("event") in ("foresight_annotation", "foresight"):
+            # The agent journal keys annotations by tool; a tree
+            # journal keys its foresight entries by task. Both are
+            # traces of the same organ, so both feed the pattern.
+            score = entry.get("score")
+            if isinstance(score, (int, float)) \
+                    and not isinstance(score, bool) \
+                    and score < threshold:
+                key = ("low-score",
+                       str(entry.get("tool") or entry.get("task")))
+                counts[key] = counts.get(key, 0) + 1
+        elif entry.get("event") == "pruned":
+            key = ("pruned", str(entry.get("task")))
+            counts[key] = counts.get(key, 0) + 1
+    total = len(journal or [])
+    return [
+        {"pattern": pattern, "key": key, "count": count,
+         "entries": total}
+        for (pattern, key), count in sorted(counts.items())
+        if count >= min_occurrences
+    ]
+
+
+def record_tree_journal(agent, journal, config=None):
+    """Record a decomposition tree's branch entries on the
+    agent journal — the store mine_journal() mines.
+
+    A tree run's journal mixes bookkeeping (node_created,
+    node_executed, cache_hit) with the branch decisions that
+    are the run's product: the foresight scores and the pruned
+    branches. Only the branch entries are recorded here, as
+    faithful copies, through the same bounded append path the
+    annotations use (rotation and SZ-4 accounting included).
+    Without this step the pruned pattern family could never
+    be mined from an agent journal: tree journals were
+    returned to the caller and dropped, while the agent
+    journal only ever received foresight annotations (S-4).
+    Returns the number of entries recorded."""
+    if agent is None:
+        return 0
+    cfg = config if config is not None else get_config(agent)
+    recorded = 0
+    for entry in journal or []:
+        if isinstance(entry, dict) \
+                and entry.get("event") in ("foresight", "pruned"):
+            _append_journal(agent, dict(entry), cfg)
+            recorded += 1
+    return recorded
+
+
 # ------------------------------------------------------------- journal
 
 def get_journal(agent):
@@ -687,8 +925,9 @@ def make_subordinate_executor(parent_agent, subordinate, loop, timeout):
 def render_plan(outcome):
     """Render a plan or gated-run outcome as tool output text:
     the branch table first (score, decision, reason), then the
-    result, then the ledger line. The full journal stays on
-    the agent for inspection."""
+    result, then the ledger line. The run's branch journal is
+    recorded on the agent (record_tree_journal) for inspection
+    and mining."""
     lines = []
     gated = outcome.get("gated")
     lines.append(

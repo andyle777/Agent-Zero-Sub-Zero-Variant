@@ -9,13 +9,23 @@ Covers the rollout contract for stages 1-2:
   - gated runs execute surviving leaves in ranked order,
     under budgets, with the ledger to prove it;
   - the ported repair-cycle engine converges and detects
-    no-progress (stage 3 engine, deliberately unwired);
-  - the ledger summary carries unit, denominator and window.
+    no-progress (stage 3 engine; wired behind repair_enabled
+    by the synthesis pass, SZ-2, default off);
+  - the ledger summary carries unit, denominator and window;
+  - the NemoClaw pattern set (Stage-1): trust tiers name the
+    stage boundaries, the config plan reports effective diffs,
+    normalization adjustments and the repair flag state the
+    plan reports (SZ-2 is canonical: repair is wired behind
+    repair_enabled, default off — not a violation), and
+    journal mining returns recurring shapes with
+    denominators.
 """
 
 import asyncio
 import copy
 from types import SimpleNamespace
+
+import pytest
 
 from plugins._subzero_hybrid import hooks
 from plugins._subzero_hybrid.extensions.python.tool_execute_before import (
@@ -429,6 +439,186 @@ def test_repair_cycle_clean_tree_converges_immediately(tmp_path):
     outcome = repair_cycle(str(tmp_path), lambda d, t, r: [])
     assert outcome["status"] == "converged"
     assert outcome["patch_rounds"] == 0
+
+
+# ------------------------------------- NemoClaw patterns (Stage-1)
+
+def test_trust_tiers_name_the_stage_boundaries():
+    assert engine.tier_for_surface("foresight extension") == "advisory"
+    assert engine.tier_for_surface("subzero_plan gated path") == "gated"
+    assert engine.tier_for_surface("repair cycle engine") == "flag-gated"
+    assert engine.tier_for_surface("tool policy (_tool_access)") \
+        == "policy-owned"
+    assert engine.tier_for_surface("no such surface") is None
+
+
+def test_plan_config_change_reports_effective_diff():
+    plan = engine.plan_config_change(
+        {"mode": "advisory"},
+        {"mode": "off", "budgets": {"max_nodes": 50}},
+    )
+    fields = {c["field"]: c for c in plan["changes"]}
+    assert fields["mode"] == {"field": "mode", "from": "advisory",
+                              "to": "off"}
+    assert fields["budgets.max_nodes"]["to"] == 50
+    assert plan["adjustments"] == []
+    assert plan["violations"] == []
+    assert "over 12 effective fields compared" in plan["summary"]
+
+
+def test_plan_config_change_surfaces_normalization_adjustments():
+    # The operator typed 7; the plan must show that what would
+    # actually take effect is the clamped 1.0, not a silent save.
+    plan = engine.plan_config_change({}, {"prune_threshold": 7})
+    assert plan["changes"] == [
+        {"field": "prune_threshold", "from": 0.35, "to": 1.0}]
+    assert plan["adjustments"] == [
+        {"field": "prune_threshold", "raw": 7, "effective": 1.0}]
+
+
+def test_plan_config_change_reports_repair_flag_state():
+    # SZ-2 is canonical (Andy's ruling, 27 Dec 2026): repair IS
+    # wired, behind repair_enabled, default off. Enabling it is
+    # a policy-owned config change, not a claim on a capability
+    # that does not exist — so the plan reports the flag's
+    # state instead of raising a violation.
+    plan = engine.plan_config_change({}, {"repair_enabled": True})
+    assert plan["violations"] == []
+    assert plan["repair"] == {
+        "wired": True, "enabled": True, "default": False}
+    # The plan reports; it does not rewrite the proposed config.
+    assert {"field": "repair_enabled", "from": False, "to": True} \
+        in plan["changes"]
+    # And with the flag left alone, the state reads disabled.
+    plan = engine.plan_config_change({}, {})
+    assert plan["repair"] == {
+        "wired": True, "enabled": False, "default": False}
+
+
+def test_plan_config_change_identical_configs_change_nothing():
+    plan = engine.plan_config_change({"mode": "off"}, {"mode": "off"})
+    assert plan["changes"] == []
+    assert plan["adjustments"] == []
+    assert plan["violations"] == []
+
+
+def test_mine_journal_finds_recurring_shapes_with_denominator():
+    journal = [
+        {"event": "foresight_annotation", "tool": "code_execution",
+         "score": 0.1},
+        {"event": "foresight_annotation", "tool": "code_execution",
+         "score": 0.2},
+        {"event": "foresight_annotation", "tool": "response",
+         "score": 0.9},
+        {"event": "pruned", "task": "Survey the workspace",
+         "score": 0.1},
+        {"event": "pruned", "task": "Survey the workspace",
+         "score": 0.2},
+        {"event": "node_executed", "id": 3},
+    ]
+    findings = engine.mine_journal(journal)
+    by_pattern = {(f["pattern"], f["key"]): f for f in findings}
+    low = by_pattern[("low-score", "code_execution")]
+    assert low["count"] == 2 and low["entries"] == 6
+    pruned = by_pattern[("pruned", "Survey the workspace")]
+    assert pruned["count"] == 2 and pruned["entries"] == 6
+    # A single occurrence is below the authorship threshold.
+    assert engine.mine_journal(journal[:1]) == []
+    assert engine.mine_journal([]) == []
+
+
+def test_plan_config_change_reports_unknown_top_level_key():
+    # A typo'd key is dropped by normalize_config; the plan must
+    # name it as an adjustment with no effective value, not let
+    # it vanish from the report entirely.
+    plan = engine.plan_config_change({}, {"repair_enabeld": True})
+    assert plan["changes"] == []
+    assert plan["adjustments"] == [
+        {"field": "repair_enabeld", "raw": True, "effective": None}]
+
+
+def test_plan_config_change_reports_malformed_nested_value():
+    # budgets as a scalar: normalization replaces the whole block
+    # with defaults, and the plan must say the value was dropped
+    # instead of showing zero changes.
+    plan = engine.plan_config_change({}, {"budgets": "lots"})
+    assert plan["changes"] == []
+    assert plan["adjustments"] == [
+        {"field": "budgets", "raw": "lots", "effective": None}]
+
+
+def test_plan_config_change_reports_unknown_nested_key():
+    plan = engine.plan_config_change(
+        {}, {"budgets": {"max_nodes": 50, "max_nods": 60}})
+    assert {"field": "budgets.max_nodes", "from": 25, "to": 50} \
+        in plan["changes"]
+    assert plan["adjustments"] == [
+        {"field": "budgets.max_nods", "raw": 60, "effective": None}]
+
+
+def test_mine_journal_ignores_boolean_scores():
+    # score: false is a flag, not a measurement. bool is an int
+    # subclass, so without an explicit guard False would count
+    # as a low score.
+    journal = [
+        {"event": "foresight_annotation", "tool": "code_execution",
+         "score": False},
+        {"event": "foresight_annotation", "tool": "code_execution",
+         "score": False},
+    ]
+    assert engine.mine_journal(journal) == []
+
+
+def test_mine_journal_rejects_min_occurrences_below_one():
+    # min_occurrences is the "recurring" bar; zero or negative
+    # would return every observed pattern, so it fails loud.
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError):
+            engine.mine_journal([], min_occurrences=bad)
+
+
+def test_record_tree_journal_records_branch_entries_only():
+    # S-4: a tree run's branch entries (foresight / pruned) are
+    # recorded on the agent journal — the store mine_journal
+    # mines — while tree bookkeeping events stay in the tree's
+    # own journal, so mining denominators stay meaningful.
+    agent = FakeAgent()
+    tree_journal = [
+        {"event": "node_created", "id": "0",
+         "task": "Survey the workspace layout"},
+        {"event": "foresight", "id": "0.3",
+         "task": "Delete the old workspace backups", "score": 0.7},
+        {"event": "pruned", "id": "0.2",
+         "task": "Survey the workspace layout", "score": 0.1},
+        {"event": "node_executed", "id": "0.1"},
+    ]
+    recorded = engine.record_tree_journal(
+        agent, tree_journal, engine.normalize_config({}))
+    assert recorded == 2
+    events = [e["event"] for e in engine.get_journal(agent)]
+    assert events == ["foresight", "pruned"]
+
+
+def test_tool_runs_make_pruned_family_minable():
+    # S-4 end-to-end: the normal mining path is the agent
+    # journal. Before the wiring fix, tree journals never
+    # reached it, so the pruned family could never be mined
+    # from an agent journal no matter how often branches were
+    # pruned. Two advisory runs of the same structured task
+    # prune the same duplicate branch twice; mining the agent
+    # journal must now surface the pruned finding.
+    config = engine.normalize_config({})
+    tool, original = _make_tool({"task": STRUCTURED_TASK}, config)
+    try:
+        asyncio.run(tool.execute())
+        asyncio.run(tool.execute())
+    finally:
+        engine.get_config = original
+    findings = engine.mine_journal(engine.get_journal(tool.agent))
+    pruned = [f for f in findings if f["pattern"] == "pruned"]
+    assert len(pruned) == 1
+    assert pruned[0]["key"] == "Survey the workspace layout"
+    assert pruned[0]["count"] == 2
 
 
 # ------------------------------------------------------------ ledger
