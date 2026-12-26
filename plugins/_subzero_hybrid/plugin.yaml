@@ -1,0 +1,7 @@
+name: _subzero_hybrid
+title: Sub-Zero Hybrid
+description: RLM/LLM hybrid layer — advisory foresight annotations over tool calls and gated recursive task decomposition through the subzero_plan tool. Advisory by default; decomposition stays behind a config flag, repair behind a later stage.
+version: 0.1.0
+settings_sections: []
+per_project_config: true
+per_agent_config: true
