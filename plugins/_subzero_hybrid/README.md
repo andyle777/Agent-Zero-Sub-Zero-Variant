@@ -22,7 +22,36 @@ and denominators, and a bounded semi-autonomous repair cycle.
 |---|---|---|
 | 1. Advisory foresight | **Implemented, default on** | The `_20_subzero_foresight` extension scores every tool call and journals the annotation on the agent; the `subzero_plan` tool returns ranked plans as data. Nothing is enforced; tool arguments are never touched. |
 | 2. Gated decomposition | **Implemented, default off** | With `gated_decomposition: true`, `subzero_plan` executes the ranked tree: pruned branches never run, budgets bind, leaves are subordinate turns dispatched through `tools/call_subordinate.py`. |
-| 3. Gated repair | **Not wired** | The repair-cycle engine is ported and tested (`helpers/hybrid/repair_loop.py`) but no tool exposes it. `repair_enabled` is a reserved flag. This is the next stage. |
+| 3. Gated repair | **Wired, default off** (synthesis pass SZ-2, 26 Dec 2026) | With `repair_enabled: true`, the `tool_execute_after` extension offers every result to the repair wiring: it triggers only on an external signal (test failure, tool error, non-zero exit, policy denial, tool exception — never the model's own assessment), runs `repair_loop.py`'s cycle bounded by `repair_max_iterations`, journals every attempt with its signal, and preserves the original failed attempt. With the flag off (default), a trigger is journalled and no attempt is made. A caller or registered patcher plus a target directory are required; the wiring never improvises either. |
+
+## Synthesis pass additions (26 Dec 2026)
+
+- **Acceptance-phase outcomes (SZ-1).** Every foresight
+  annotation now carries an outcome class — *grounded* /
+  *repaired* / *cancelled* / *unstated* — written at result
+  time by the `tool_execute_after` extension
+  (`_20_subzero_outcome`). An annotation that stated no
+  expectation records *unstated*, never a silent *grounded*.
+- **Journal archive (SZ-4).** Rotation moves entries to an
+  append-only archive (JSONL, `journal_archive_path`) plus
+  an in-memory accounting record; `total == current +
+  archived` holds exactly (`engine.journal_accounting`).
+- **Prompt, not recast (SZ-5).** When the journal shows
+  ≥2 prior surfaced failures for the same tool and error
+  class, the annotation takes prompt form: it names the
+  pattern, requires the agent to state what went wrong and
+  regenerate, and flags any correction with the wrong→right
+  pair adjacent.
+- **Frozen regression suite (SZ-3).** `tests/
+  regression_cases.json` (27 development cases in 5
+  capability cells, all ≥5 per cell) plus a sealed holdout
+  slice (`regression_cases_sealed.json`, 6 of 33 cases);
+  score with `tests/run_regression.py`, results archive to
+  `tests/regression_archive.md`.
+- **Decomposition measurement protocol (SZ-6).**
+  `docs/subzero-decomposition-measurement-protocol.md` —
+  the pre-registered claim bar and multiple-baseline design
+  Stage 2 must satisfy before any default-on discussion.
 
 Disabling the plugin removes the extension and the tool from
 the agent's paths entirely — the plugin is inert when
@@ -70,8 +99,10 @@ helpers/hybrid/rlm.py            recursive task tree (ported engine)
 helpers/hybrid/efficiency.py     RunLedger accounting (ported)
 helpers/hybrid/repair_loop.py    repair cycle engine (ported; stage 3, unwired)
 helpers/hybrid/foresight.py      deterministic decomposer + rankers
-helpers/hybrid/engine.py         config, journal, plan/gated wiring
+helpers/hybrid/engine.py         config, journal (+ archive/outcomes), plan/gated wiring, repair wiring
 tools/subzero_plan.py            the plan/execute tool
 extensions/python/tool_execute_before/_20_subzero_foresight.py
+extensions/python/tool_execute_after/_20_subzero_outcome.py   outcome classes (SZ-1) + repair trigger (SZ-2)
 tests/test_subzero_hybrid.py     plugin tests
+tests/regression_cases*.json    SZ-3 frozen suite + sealed slice; tests/regression.py scores it
 ```

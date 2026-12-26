@@ -17,21 +17,39 @@ Composition rules (hybrid-design.md §8, non-negotiable):
     the standard pipeline.
   - Foresight output is data. Annotations and scores are
     journalled, never consumed as an allow/deny input.
-  - The repair cycle is not wired to any tool in this pass
-    (rollout stage 3); repair_loop.py is ported and tested as
-    an engine only.
+  - The repair cycle was engine-only in R&D pass 1. The
+    synthesis pass (SZ-2) wires it behind repair_enabled
+    (default still off): it may trigger only on an external
+    signal, is bounded by repair_max_iterations, journals
+    every attempt with its triggering signal, and preserves
+    the original failed attempt.
+  - Every foresight annotation carries an acceptance-phase
+    outcome (SZ-1), written at result time by the
+    tool_execute_after extension: grounded / repaired /
+    cancelled / unstated. An unstated expectation records
+    "unstated", never a silent "grounded".
+  - Journal rotation archives instead of dropping (SZ-4):
+    entries past the bound move to an append-only archive,
+    and total == current + archived holds exactly, always.
 """
 
 import asyncio
 import concurrent.futures
+import copy
+import json
+import os
+import re
 import time
 
 from plugins._subzero_hybrid.helpers.hybrid import foresight
+from plugins._subzero_hybrid.helpers.hybrid import repair_loop
 from plugins._subzero_hybrid.helpers.hybrid.efficiency import RunLedger
 from plugins._subzero_hybrid.helpers.hybrid.rlm import RecursiveTaskTree
 
 PLUGIN_NAME = "_subzero_hybrid"
 JOURNAL_DATA_KEY = "_subzero_hybrid_journal"
+JOURNAL_TOTAL_KEY = "_subzero_hybrid_journal_total"
+JOURNAL_ARCHIVE_KEY = "_subzero_hybrid_journal_archive"
 SUBORDINATE_SLOT = "subzero_hybrid"
 DRY_LEAF_RESULT = "[advisory plan — leaf not executed]"
 
@@ -44,6 +62,7 @@ DEFAULT_CONFIG = {
     "budgets": {"max_depth": 3, "max_nodes": 25, "leaf_steps": 8},
     "prune_threshold": 0.35,
     "journal_max_entries": 200,
+    "journal_archive_path": "",
     "leaf_timeout_seconds": 1800,
 }
 
@@ -112,6 +131,8 @@ def normalize_config(config):
         _clamp(raw.get("journal_max_entries"), 10, 5000,
                DEFAULT_CONFIG["journal_max_entries"])
     )
+    out["journal_archive_path"] = str(
+        raw.get("journal_archive_path") or "")
     out["leaf_timeout_seconds"] = int(
         _clamp(raw.get("leaf_timeout_seconds"), 10, 7200,
                DEFAULT_CONFIG["leaf_timeout_seconds"])
@@ -143,17 +164,122 @@ def get_journal(agent):
     return journal
 
 
+def _default_archive_path():
+    try:
+        from helpers.files import get_abs_path
+
+        return get_abs_path(
+            "usr", "plugins", PLUGIN_NAME, "journal_archive.jsonl")
+    except Exception:
+        return ""
+
+
+def _archive_entries(agent, entries, config):
+    """SZ-4: rotation moves entries to an append-only archive
+    instead of deleting them. The in-memory archive list on
+    the agent is the accounting record; the JSONL file (when a
+    path resolves) is its durable copy. A failed file write
+    never loses an entry — the in-memory list already holds
+    it, and the accounting equality is stated over that list.
+    """
+    if agent is None or not entries:
+        return
+    archive = agent.get_data(JOURNAL_ARCHIVE_KEY)
+    if not isinstance(archive, list):
+        archive = []
+        agent.set_data(JOURNAL_ARCHIVE_KEY, archive)
+    archive.extend(entries)
+    path = str((config or {}).get("journal_archive_path") or "")
+    if not path:
+        path = _default_archive_path()
+    if path:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                for entry in entries:
+                    fh.write(json.dumps(entry, default=str) + "\n")
+        except Exception:
+            pass  # the in-memory archive above is the record
+
+
+def get_journal_archive(agent):
+    """Entries rotated out of the working journal (SZ-4), in
+    the order they were journalled."""
+    if agent is None:
+        return []
+    archive = agent.get_data(JOURNAL_ARCHIVE_KEY)
+    return archive if isinstance(archive, list) else []
+
+
+def journal_accounting(agent, config=None):
+    """Exact journal accounting (SZ-4's proving check):
+    total_journalled == current + archived, at any time, with
+    the denominator being all journalled entries."""
+    journal = get_journal(agent)
+    archive = get_journal_archive(agent)
+    total = 0
+    if agent is not None:
+        stored = agent.get_data(JOURNAL_TOTAL_KEY)
+        total = stored if isinstance(stored, int) else 0
+    return {
+        "total_journalled": total,
+        "current": len(journal),
+        "archived": len(archive),
+    }
+
+
 def _append_journal(agent, entry, config):
     journal = get_journal(agent)
     journal.append(entry)
+    if agent is not None:
+        stored = agent.get_data(JOURNAL_TOTAL_KEY)
+        agent.set_data(
+            JOURNAL_TOTAL_KEY,
+            (stored if isinstance(stored, int) else 0) + 1,
+        )
     limit = int(config.get("journal_max_entries") or 200)
     overflow = len(journal) - limit
     if overflow > 0:
+        _archive_entries(agent, journal[:overflow], config)
         del journal[:overflow]
     return entry
 
 
 # ------------------------------------------------------------- advisory
+
+OUTCOME_CLASSES = ("grounded", "repaired", "cancelled", "unstated")
+
+
+def error_class_for(reasons):
+    """The error class of an annotation, from its foresight
+    reasons. Classes are the pattern key SZ-5 counts over:
+    two failures share a class when foresight named the same
+    kind of trouble for both."""
+    for reason in reasons or []:
+        text = str(reason)
+        if "_tool_access" in text:
+            return "policy_store_touch"
+        if "destructive shell shape" in text:
+            return "destructive_shell"
+        if "argument payload" in text:
+            return "oversize_payload"
+        if "distinct paths" in text:
+            return "wide_blast_radius"
+    return "clean"
+
+
+def _prior_failures(journal, tool_name, error_class):
+    """Journal entries for the same tool and error class whose
+    outcome was cancelled — surfaced failures, the only ones a
+    pattern may be counted from."""
+    return [
+        entry for entry in journal
+        if entry.get("event") == "foresight_annotation"
+        and entry.get("tool") == tool_name
+        and entry.get("error_class") == error_class
+        and entry.get("outcome") == "cancelled"
+    ]
+
 
 def annotate_tool_call(agent, tool_name, tool_args, config=None):
     """Stage 1 (advisory foresight): score one impending tool
@@ -161,7 +287,18 @@ def annotate_tool_call(agent, tool_name, tool_args, config=None):
     None when the plugin is off. Never mutates tool_args and
     never raises — the extension that calls this sits on the
     tool-execution path, and an advisory organ must not be
-    able to break execution."""
+    able to break execution.
+
+    The entry carries the acceptance-phase fields (SZ-1):
+    whether foresight stated an expectation, and the outcome
+    slot the tool_execute_after extension fills at result
+    time. When the journal shows a repeated failure pattern
+    for this tool and error class (>=2 prior surfaced
+    failures), the annotation takes prompt form (SZ-5): it
+    names the pattern and requires the agent to state what
+    went wrong and regenerate, instead of silently annotating
+    the correct call; any correction it carries is flagged,
+    with the wrong->right pair adjacent."""
     try:
         cfg = config if config is not None else get_config(agent)
         if cfg.get("mode") == "off":
@@ -169,6 +306,7 @@ def annotate_tool_call(agent, tool_name, tool_args, config=None):
         score, reasons = foresight.score_tool_call(
             tool_name, tool_args if isinstance(tool_args, dict) else {}
         )
+        error_class = error_class_for(reasons)
         entry = {
             "event": "foresight_annotation",
             "time": time.time(),
@@ -178,10 +316,272 @@ def annotate_tool_call(agent, tool_name, tool_args, config=None):
             "mode": cfg.get("mode"),
             "gated_decomposition": bool(cfg.get("gated_decomposition")),
             "decision": "advisory — execution unaffected",
+            "error_class": error_class,
+            "expectation_stated": bool(reasons) or float(score) < 1.0,
+            "outcome": None,
+            "outcome_time": None,
+            "annotation_form": "annotation",
         }
         if agent is not None:
+            priors = _prior_failures(
+                get_journal(agent), tool_name, error_class)
+            if error_class != "clean" and len(priors) >= 2:
+                entry["annotation_form"] = "prompt"
+                entry["prompt"] = (
+                    f"Repeated failure pattern: '{tool_name}' has "
+                    f"failed {len(priors)} times before with error "
+                    f"class '{error_class}'. State what went wrong "
+                    "in those attempts and how this call removes "
+                    "that cause, then regenerate the call. "
+                    "(Sub-Zero foresight prompt — an elicited "
+                    "correction, not a silent one.)"
+                )
+                entry["correction"] = {
+                    "flagged": True,
+                    "wrong": (
+                        f"{tool_name} call failing with "
+                        f"{error_class}"),
+                    "right": (
+                        "the regenerated call, with the stated "
+                        "cause removed"),
+                }
             _append_journal(agent, entry, cfg)
         return entry
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------- outcomes
+
+def classify_outcome(entry, status):
+    """The acceptance-phase outcome class (SZ-1) for one
+    journalled call. status is the result-time fact:
+    "completed" (a result was produced and stood), "failed"
+    (an error result, dropped), or "cancelled" (no result —
+    abandoned). Rules, in order:
+
+      - no expectation was ever stated -> "unstated", never
+        a silent "grounded";
+      - completed -> "grounded";
+      - failed or cancelled -> "cancelled" (the contribution
+        was never accepted); a later converged repair upgrades
+        it to "repaired" via mark_outcome_repaired.
+    """
+    if not entry.get("expectation_stated"):
+        return "unstated"
+    if status == "completed":
+        return "grounded"
+    return "cancelled"
+
+
+def _latest_annotation(agent, tool_name, outcome_marker):
+    journal = get_journal(agent)
+    for entry in reversed(journal):
+        if (
+            entry.get("event") == "foresight_annotation"
+            and entry.get("tool") == tool_name
+            and entry.get("outcome") == outcome_marker
+        ):
+            return entry
+    return None
+
+
+def record_tool_outcome(agent, tool_name, status, config=None):
+    """Write the outcome class onto the newest annotation for
+    this tool that has none yet (SZ-1). Called at result time
+    by the tool_execute_after extension. Returns the entry, or
+    None when there is nothing to record. Never raises."""
+    try:
+        if agent is None:
+            return None
+        entry = _latest_annotation(agent, tool_name, None)
+        if entry is None:
+            return None
+        entry["outcome"] = classify_outcome(entry, status)
+        entry["outcome_time"] = time.time()
+        return entry
+    except Exception:
+        return None
+
+
+def mark_outcome_repaired(agent, tool_name, config=None):
+    """Upgrade the newest cancelled annotation for this tool
+    to "repaired" (SZ-1/SZ-2): the work was recovered by a
+    repair cycle after its failure. The superseded class is
+    kept on the entry — the journal does not rewrite its own
+    history. Never raises."""
+    try:
+        if agent is None:
+            return None
+        entry = _latest_annotation(agent, tool_name, "cancelled")
+        if entry is None:
+            return None
+        entry["outcome_superseded"] = "cancelled"
+        entry["outcome"] = "repaired"
+        entry["outcome_time"] = time.time()
+        return entry
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------- repair (SZ-2)
+
+# Repair may trigger ONLY on an external signal — a fact
+# about the world, never the model's assessment of its own
+# work (Huang et al., ICLR 2024: intrinsic self-correction
+# degrades accuracy on every benchmark tested once oracle
+# stopping is removed; CRITIC, ICLR 2024: the gains come
+# from tool-interacted critique). The known signal set:
+EXTERNAL_SIGNALS = (
+    "test_failure",
+    "tool_error",
+    "nonzero_exit",
+    "policy_denial",
+    "tool_exception",
+)
+
+_NONZERO_EXIT_RE = re.compile(
+    r"(?:exit|return)\s*code[:\s]+([1-9][0-9]*)", re.IGNORECASE)
+_TEST_FAILURE_RE = re.compile(r"\bFAILED\b|tests? failed", re.IGNORECASE)
+
+_REPAIR_PATCHER = None
+
+
+def register_repair_patcher(patcher):
+    """Register the patcher the wired repair cycle uses when
+    a caller does not supply one. A patcher is
+    patcher(defects, target_dir, round_number) -> [actions];
+    it is the only writer in the cycle (repair_loop's own
+    contract). Registration is explicit and in-process —
+    nothing is discovered or loaded implicitly."""
+    global _REPAIR_PATCHER
+    _REPAIR_PATCHER = patcher
+
+
+def _response_text(response):
+    if response is None:
+        return ""
+    return str(getattr(response, "message", "") or "")
+
+
+def detect_external_signal(tool_name, response=None, error=None,
+                           signal=None):
+    """Classify the external signal a tool result carries, or
+    return None. A clean result carries no signal, and no
+    signal means no repair — the model's opinion that its
+    work "could be better" is not in this function's
+    vocabulary, deliberately."""
+    if signal is not None:
+        return signal if signal in EXTERNAL_SIGNALS else None
+    if error is not None:
+        return "tool_exception"
+    text = _response_text(response)
+    if not text:
+        return None
+    if _NONZERO_EXIT_RE.search(text):
+        return "nonzero_exit"
+    if _TEST_FAILURE_RE.search(text):
+        return "test_failure"
+    stripped = text.lstrip()
+    if stripped.startswith(("Error:", "ERROR", "Traceback")):
+        return "tool_error"
+    return None
+
+
+def run_repair_if_triggered(agent, tool_name, tool_args=None,
+                            response=None, error=None, signal=None,
+                            target_dir=None, patcher=None,
+                            config=None):
+    """Stage 3 wiring (SZ-2). Called at result time.
+
+    Behaviour, in order:
+      - no external signal -> None; nothing is journalled and
+        nothing is attempted;
+      - signal present, repair_enabled false (the default) ->
+        the trigger is journalled with its signal and the
+        decision "flag off"; no attempt is made;
+      - signal present, flag on -> the original failed attempt
+        (tool, arguments, result excerpt) is journalled
+        BEFORE any repair runs, preserved whatever happens;
+        the repair cycle then runs bounded by
+        repair_max_iterations, and every attempt is journalled
+        with its triggering signal. A converged cycle upgrades
+        the call's outcome to "repaired" (SZ-1).
+
+    The cycle needs a target directory and a patcher (the
+    caller's, or the registered one). Without both, the
+    attempt is journalled as not executed — repair is never
+    improvised around a missing organ. Repair runs inside
+    the agent loop under the same tool policy as any other
+    work and never writes under plugins/_tool_access/.
+    Never raises."""
+    try:
+        cfg = config if config is not None else get_config(agent)
+        sig = detect_external_signal(tool_name, response=response,
+                                     error=error, signal=signal)
+        if sig is None:
+            return None
+        result = {"triggered": True, "attempted": False,
+                  "signal": sig, "status": None}
+        if agent is None:
+            return result
+        if not cfg.get("repair_enabled"):
+            _append_journal(agent, {
+                "event": "repair_trigger",
+                "time": time.time(),
+                "tool": tool_name,
+                "signal": sig,
+                "decision": "repair_enabled is false — trigger "
+                            "recorded, no attempt made",
+            }, cfg)
+            result["reason"] = "flag_off"
+            return result
+        try:
+            original_args = copy.deepcopy(tool_args or {})
+        except Exception:
+            original_args = {"unserialisable": str(tool_args)[:200]}
+        original = {
+            "tool": tool_name,
+            "args": original_args,
+            "result_excerpt": _response_text(response)[:500] or None,
+            "error": (f"{type(error).__name__}: {error}"
+                      if error is not None else None),
+        }
+        effective_patcher = patcher or _REPAIR_PATCHER
+        if effective_patcher is None or not target_dir:
+            _append_journal(agent, {
+                "event": "repair_attempt",
+                "time": time.time(),
+                "tool": tool_name,
+                "signal": sig,
+                "original": original,
+                "decision": "no patcher or no target directory "
+                            "available — attempt recorded, cycle "
+                            "not executed",
+            }, cfg)
+            result["reason"] = "no_patcher_or_target"
+            return result
+        outcome = repair_loop.repair_cycle(
+            target_dir,
+            effective_patcher,
+            max_iterations=int(cfg.get("repair_max_iterations") or 3),
+            iroh_cli=cfg.get("iroh_cli_path") or None,
+        )
+        _append_journal(agent, {
+            "event": "repair_attempt",
+            "time": time.time(),
+            "tool": tool_name,
+            "signal": sig,
+            "original": original,
+            "status": outcome["status"],
+            "patch_rounds": outcome["patch_rounds"],
+            "decision": f"repair cycle finished: {outcome['status']}",
+        }, cfg)
+        result["attempted"] = True
+        result["status"] = outcome["status"]
+        if outcome["status"] == "converged":
+            mark_outcome_repaired(agent, tool_name, cfg)
+        return result
     except Exception:
         return None
 

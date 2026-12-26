@@ -21,13 +21,22 @@ mode: advisory
 # data and executes nothing.
 gated_decomposition: false
 
-# Stage 3 — gated repair. NOT WIRED in this pass: the repair
-# cycle engine is ported and tested, but no tool exposes it.
-# This flag is reserved so the stage-3 rollout does not need
-# a config migration. Known residual, stated per the design:
-# an allowed code-execution tool can rewrite any file,
-# including policy stores — hard protection against a patcher
-# is deployment-level, not plugin-level.
+# Stage 3 — gated repair. WIRED in the synthesis pass
+# (SZ-2, 26 Dec 2026): the tool_execute_after extension
+# offers every result to the repair wiring, which triggers
+# ONLY on an external signal (test failure, tool error,
+# non-zero exit, policy denial, tool exception — never the
+# model's own assessment), runs the repair cycle bounded by
+# repair_max_iterations, journals every attempt with its
+# signal, and preserves the original failed attempt. With
+# this flag false (default), a trigger is journalled and no
+# attempt is made. A patcher and a target directory must be
+# supplied by a caller or registered with the engine; the
+# wiring never improvises either. Known residual, stated
+# per the design: an allowed code-execution tool can
+# rewrite any file, including policy stores — hard
+# protection against a patcher is deployment-level, not
+# plugin-level.
 repair_enabled: false
 repair_max_iterations: 3
 
@@ -48,8 +57,17 @@ budgets:
 # journalled with its reason either way.
 prune_threshold: 0.35
 
-# Per-agent foresight journal bound (entries, oldest dropped).
+# Per-agent foresight journal bound (entries). On rotation,
+# entries move to an append-only archive instead of being
+# dropped (SZ-4): the archive file below, plus the
+# in-memory accounting record on the agent
+# (total == current + archived, exactly).
 journal_max_entries: 200
+
+# Append-only journal archive (JSONL). Empty (default):
+# usr/plugins/_subzero_hybrid/journal_archive.jsonl under
+# the Agent Zero root.
+journal_archive_path: ""
 
 # Wall-clock bound for one subordinate leaf in a gated run.
 leaf_timeout_seconds: 1800
