@@ -76,6 +76,14 @@ class BackupService:
         except Exception:
             return "unknown"
 
+    @staticmethod
+    def _is_within_root(resolved_path: str, resolved_root: str) -> bool:
+        """True when an already-resolved path lies inside an already-resolved root."""
+        try:
+            return os.path.commonpath([resolved_path, resolved_root]) == resolved_root
+        except ValueError:
+            return False
+
     def _resolve_path(self, pattern_path: str) -> str:
         """Resolve pattern path to absolute system path (now patterns are already absolute)"""
         return pattern_path
@@ -275,6 +283,7 @@ class BackupService:
             for base_pattern_path, base_real_path in self.base_paths.items():
                 if not os.path.exists(base_real_path):
                     continue
+                resolved_base = os.path.realpath(base_real_path)
 
                 for root, dirs, files_list in os.walk(base_real_path):
                     # Filter hidden directories if not included, BUT allow explicit ones
@@ -307,6 +316,16 @@ class BackupService:
                         relative_path = pattern_path.lstrip('/')
 
                         if spec.match_file(relative_path):
+                            # A symlinked file whose target escapes the
+                            # walked base must not be collected: archiving
+                            # would read through the link and leak the
+                            # target's contents into the backup (#2136).
+                            # In-root symlinks keep the historical
+                            # behaviour and are collected normally.
+                            if not self._is_within_root(
+                                os.path.realpath(file_path), resolved_base
+                            ):
+                                continue
                             try:
                                 stat = os.stat(file_path)
                                 matched_files.append({
@@ -416,6 +435,10 @@ class BackupService:
                     archive_path = file_info["path"].lstrip('/')
 
                     try:
+                        # Containment is enforced at collection time in
+                        # test_patterns (#2136): entries reaching this loop
+                        # have already been verified to resolve inside the
+                        # walked base, so write them as collected.
                         if os.path.exists(real_path) and os.path.isfile(real_path):
                             zipf.write(real_path, archive_path)
                     except (OSError, IOError) as e:
@@ -522,6 +545,22 @@ class BackupService:
                         from pathspec import PathSpec
                         restore_spec = PathSpec.from_lines("gitignore", pattern_lines)
 
+                # Compute the clean list BEFORE the conflict check: restore
+                # deletes these files first, so a target the clean step is
+                # about to remove must not count as "existing" for the skip
+                # policy (#2134). Both sides are realpath-normalised so
+                # symlinked roots cannot mismatch.
+                files_to_delete = []
+                if clean_before_restore:
+                    # Use user-edited metadata for clean operations so patterns from ACE editor are used
+                    files_to_delete = await self._find_files_to_clean_with_user_metadata(backup_metadata, original_backup_metadata)
+                clean_paths = {
+                    os.path.realpath(entry[key])
+                    for entry in files_to_delete
+                    for key in ("real_path", "path")
+                    if entry.get(key)
+                }
+
                 # Process each file in archive
                 for archive_path in archive_files:
                     # Archive path is already the correct relative path (e.g., "a0/tmp/settings.json")
@@ -545,7 +584,7 @@ class BackupService:
                         continue
 
                     # Check file conflict policy for existing files
-                    if os.path.exists(target_path):
+                    if os.path.exists(target_path) and os.path.realpath(target_path) not in clean_paths:
                         if overwrite_policy == "skip":
                             skipped_files.append({
                                 "archive_path": archive_path,
@@ -561,12 +600,6 @@ class BackupService:
                         "target_path": target_path,
                         "action": "restore"
                     })
-
-                # Handle clean before restore if requested
-                files_to_delete = []
-                if clean_before_restore:
-                    # Use user-edited metadata for clean operations so patterns from ACE editor are used
-                    files_to_delete = await self._find_files_to_clean_with_user_metadata(backup_metadata, original_backup_metadata)
 
                 # Combine delete and restore operations for preview
                 all_operations = files_to_delete + files_to_restore

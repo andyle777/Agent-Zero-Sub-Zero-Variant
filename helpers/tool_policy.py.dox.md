@@ -66,6 +66,16 @@
 - Resolution performs no model calls and logs no secrets.
 - Prompt and native-schema batches reuse their freshly loaded policy while
   runtime execution gates continue to resolve current policy independently.
+- The local `input` tool (`plugin:_code_execution:input`) resolves through
+  the same `code_execution_tool` terminal-action policy as `input_remote`;
+  denying terminal input denies both.
+- `resolve_tool` intersects the agent's own policy with the custom policy of
+  every superior in the delegation chain (`_superior` context data), so a
+  subordinate cannot exceed the profile policy of any ancestor; superiors
+  without a custom policy impose nothing.
+- `is_tool_access_config_path(path)` structurally identifies this plugin's
+  scoped `config.json` files (after path normalization) so file-writing
+  tools can refuse agent edits to the policy that governs the agent.
 
 ## Verification
 

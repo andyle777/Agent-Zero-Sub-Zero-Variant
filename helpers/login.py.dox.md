@@ -20,6 +20,10 @@
 - Update this file whenever public functions, classes, persistence behavior, path/security assumptions, side effects, or cross-module contracts change.
 - Observed side-effect areas: secret handling.
 - Imported dependency areas include: `hashlib`, `helpers`.
+- `get_session_auth_value(secret)` derives the session-cookie value as
+  HMAC-SHA256 of the credentials hash keyed by the server secret; the raw
+  unsalted credentials hash is never stored in a cookie or compared
+  directly. Returns `None` when no credentials or no secret are configured.
 
 ## Key Concepts
 

@@ -7,7 +7,6 @@ from plugins._telegram_integration.helpers.constants import (
     CTX_TG_ATTACHMENTS,
     CTX_TG_KEYBOARD,
     CTX_TG_TYPING_STOP,
-    CTX_TG_REPLY_TO,
 )
 from plugins._telegram_integration.helpers.dependencies import ensure_dependencies
 
@@ -44,7 +43,7 @@ class TelegramAutoReply(Extension):
 
             await heartbeat.stop(context)
             draft_stream.clear(context)
-            context.data.pop(CTX_TG_REPLY_TO, None)
+            draft_stream.consume_reply_to(context)
 
     async def _send_reply(
         self,

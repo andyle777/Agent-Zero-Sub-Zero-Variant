@@ -43,6 +43,8 @@
   use the shared presentation catalog while current status may still report an
   existing chat that uses the utility profile.
 - Model picker status shows the effective preset; clearing a chat override returns to its scoped preset rather than assuming `Default`.
+- Heartbeat tasks live in a module-level registry in `helpers/heartbeat.py` keyed by the stable context ID, never in serialized context data: `asyncio` tasks/events do not survive context rebuilds, and a stop issued against a rebuilt context instance must still cancel the running loop.
+- Reply targets are a queue in context data, consumed oldest-first: a turn's reply quotes the message that started the turn, not the latest message queued while the agent worked. The per-bot `reply_to_mode` setting (`all` default, `first`, `off`) controls whether outgoing replies carry the quote.
 
 ## Work Guidance
 

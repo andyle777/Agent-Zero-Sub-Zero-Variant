@@ -39,6 +39,7 @@
 - `ApiHandler` defines `requires_csrf(...)`.
 - `ApiHandler` defines `requires_api_key(...)`.
 - `ApiHandler` defines `requires_loopback(...)`.
+- `requires_auth` compares the session cookie against the HMAC-derived session value from `helpers.login.get_session_auth_value`, keyed by the Flask app secret; the raw credentials hash is never accepted.
 - Observed side-effect areas: filesystem reads, filesystem writes, filesystem deletion, WebSocket state, plugin state, settings/state persistence, secret handling.
 - Imported dependency areas include: `abc`, `flask`, `functools`, `helpers`, `helpers.errors`, `helpers.network`, `helpers.print_style`, `json`, `pathlib`, `threading`, `typing`, `werkzeug.wrappers.response`.
 

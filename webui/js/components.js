@@ -183,6 +183,19 @@ export async function importComponent(path, targetElement) {
     return doc;
   } catch (error) {
     console.error("Error importing component:", error);
+    // Never leave the loading placeholder behind on failure (#1921): the
+    // component would spin forever with no error UI. Replace it with a
+    // visible error note so the failure is diagnosable from the page.
+    if (targetElement) {
+      const loadingEl = targetElement.querySelector(':scope > .loading');
+      if (loadingEl) {
+        targetElement.removeChild(loadingEl);
+      }
+      const errorEl = document.createElement("div");
+      errorEl.className = "component-error";
+      errorEl.textContent = `Failed to load component: ${path}`;
+      targetElement.appendChild(errorEl);
+    }
     throw error;
   } finally {
     // Release the lock when done, regardless of success or failure

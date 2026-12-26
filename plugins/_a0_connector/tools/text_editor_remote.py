@@ -6,6 +6,7 @@ import uuid
 from typing import Any
 
 from helpers.tool import Response, Tool
+from helpers.tool_policy import is_tool_access_config_path
 from helpers.ws_manager import (
     ConnectionNotFoundError,
     WsPayloadTooLargeError,
@@ -91,6 +92,15 @@ class TextEditorRemote(Tool):
         path = str(self.args.get("path", "")).strip()
         if not path:
             return Response(message="path is required", break_loop=False)
+
+        if op in {"write", "patch"} and is_tool_access_config_path(path):
+            return Response(
+                message=(
+                    "the _tool_access policy file is protected and cannot be "
+                    "modified with text_editor_remote"
+                ),
+                break_loop=False,
+            )
 
         if op == "read":
             payload: dict[str, Any] = {}

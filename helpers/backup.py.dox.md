@@ -29,6 +29,8 @@
 - Default backup metadata includes persistent `/usr` data but excludes Time Travel shadow history under `usr/.time_travel/**` and Orchestrator state and credentials under `usr/plugins/_orchestrator/data/**`.
 - Restoring `usr/.env` preserves the destination instance's allowed origins while restoring authentication and other portable configuration from the archive.
 - Preview and restore normalize logical archive paths while preserving symlink names for pattern matching, overwrite policies, and `usr/.env` origin preservation. Resolved targets must stay inside the current Agent Zero root. Restore validates every member before cleanup or extraction and rechecks each target before use.
+- Backup pattern matching (`test_patterns`, the collection choke point for both previews and `create_backup`) resolves every candidate with `os.path.realpath` and skips files whose resolved path escapes the walked base root, so a symlink planted inside the tree cannot exfiltrate files outside it; symlinks that resolve inside the root keep their historical behavior, and the walked root itself may be a symlink.
+- `preview_restore` simulates the clean step before applying the skip-existing policy: a target that the clean step would delete is not reported as an existing-file conflict under clean+skip.
 
 ## Key Concepts
 

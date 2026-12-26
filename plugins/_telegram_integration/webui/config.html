@@ -228,6 +228,21 @@
                       </div>
                     </div>
 
+                    <div class="field">
+                      <div class="field-label">
+                        <div class="field-title">Quoted replies</div>
+                        <div class="field-description">Control whether bot replies quote the message they answer
+                          with a reply preview.</div>
+                      </div>
+                      <div class="field-control">
+                        <select x-model="bot.reply_to_mode">
+                          <option value="all">Quote on every reply</option>
+                          <option value="first">Quote only on the first reply</option>
+                          <option value="off">Never quote</option>
+                        </select>
+                      </div>
+                    </div>
+
                     <div class="field" x-show="bot.group_mode !== 'off'">
                       <div class="field-label">
                         <div class="field-title">Welcome new members</div>

@@ -30,6 +30,16 @@ def _set_session(client, **values) -> None:
             sess[key] = value
 
 
+def _derived_auth() -> str:
+    """Session value the login handler stores since #2138: the HMAC of the
+    (mocked) credentials hash keyed by the test app's secret."""
+    from helpers import login
+
+    value = login.get_session_auth_value("test-secret")
+    assert value is not None
+    return value
+
+
 def _set_csrf_cookie(client, token: str) -> None:
     cookie_name = f"csrf_token_{runtime.get_runtime_id()}"
     client.set_cookie(cookie_name, token)
@@ -86,7 +96,7 @@ def test_http_csrf_rejects_missing_token(monkeypatch) -> None:
         return Response("ok", status=200)
 
     client = app.test_client()
-    _set_session(client, authentication="hash", csrf_token="csrf-2")
+    _set_session(client, authentication=_derived_auth(), csrf_token="csrf-2")
     response = client.get("/secure")
     assert response.status_code == 403
 
@@ -105,7 +115,7 @@ def test_http_csrf_accepts_valid_header_without_cookie(monkeypatch) -> None:
         return Response("ok", status=200)
 
     client = app.test_client()
-    _set_session(client, authentication="hash", csrf_token="csrf-3")
+    _set_session(client, authentication=_derived_auth(), csrf_token="csrf-3")
     response = client.get("/secure", headers={"X-CSRF-Token": "csrf-3"})
     assert response.status_code == 200
 
@@ -124,7 +134,7 @@ def test_http_csrf_accepts_valid_cookie(monkeypatch) -> None:
         return Response("ok", status=200)
 
     client = app.test_client()
-    _set_session(client, authentication="hash", csrf_token="csrf-4")
+    _set_session(client, authentication=_derived_auth(), csrf_token="csrf-4")
     _set_csrf_cookie(client, "csrf-4")
     response = client.get("/secure")
     assert response.status_code == 200

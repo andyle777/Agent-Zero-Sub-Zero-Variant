@@ -95,6 +95,11 @@
 - Helper modules own reusable framework APIs and must preserve public callers unless all callers, tests, and docs are updated together.
 - Update this file whenever public functions, classes, persistence behavior, path/security assumptions, side effects, or cross-module contracts change.
 - Observed side-effect areas: filesystem reads, filesystem writes, filesystem deletion, network calls, settings/state persistence, secret handling, scheduler state.
+- Tasks persist an `agent_profile` field recording the profile of the agent
+  that created them; dedicated-context execution initializes the task's
+  agent with that profile rather than the profile of whoever later runs or
+  edits the task. Tasks saved before the field existed load with
+  `agent_profile=None` and keep their historical behavior.
 - Imported dependency areas include: `agent`, `asyncio`, `crontab`, `datetime`, `enum`, `helpers`, `helpers.defer`, `helpers.files`, `helpers.localization`, `helpers.persist_chat`, `helpers.print_style`, `initialize`, `nest_asyncio`, `os`, `os.path`, `pydantic`.
 
 ## Key Concepts

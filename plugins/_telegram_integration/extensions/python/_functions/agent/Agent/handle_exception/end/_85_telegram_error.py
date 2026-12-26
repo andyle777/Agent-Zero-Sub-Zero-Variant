@@ -4,7 +4,6 @@ from helpers.print_style import PrintStyle
 from plugins._telegram_integration.helpers.constants import (
     CTX_TG_BOT,
     CTX_TG_ERROR_SENT,
-    CTX_TG_REPLY_TO,
     CTX_TG_TYPING_STOP,
 )
 
@@ -40,4 +39,4 @@ class TelegramFriendlyError(Extension):
             typing_stop.set()
         await heartbeat.stop(context)
         draft_stream.clear(context)
-        context.data.pop(CTX_TG_REPLY_TO, None)
+        draft_stream.consume_reply_to(context)

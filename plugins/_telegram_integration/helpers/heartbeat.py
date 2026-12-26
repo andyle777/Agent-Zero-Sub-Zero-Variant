@@ -18,26 +18,48 @@ from plugins._telegram_integration.helpers.constants import (
 
 HEARTBEAT_INTERVAL_SECONDS = 180
 
+# Live heartbeat tasks are process state, not chat state (#2140). They used
+# to be stored in context.data, but asyncio.Task/Event objects are not
+# serializable and do not survive a context rebuild (lazy unload/reload):
+# stop() then ran against a different context instance, found nothing, and
+# the orphaned loop kept pinging forever with no way to reach it. A
+# module-level registry keyed by the stable context id lets any context
+# instance for the same chat start/stop the one running loop.
+_REGISTRY: dict[str, tuple[asyncio.Task, asyncio.Event]] = {}
+
+
+def _registry_key(context: AgentContext) -> str:
+    return str(getattr(context, "id", None) or id(context))
+
+
+def _sweep_finished() -> None:
+    for key in [key for key, (task, _event) in _REGISTRY.items() if task.done()]:
+        _REGISTRY.pop(key, None)
+
 
 async def start(context: AgentContext) -> None:
-    task = context.data.get(CTX_TG_HEARTBEAT_TASK)
-    if task and not task.done():
+    _sweep_finished()
+    key = _registry_key(context)
+    entry = _REGISTRY.get(key)
+    if entry and not entry[0].done():
         return
 
     stop_event = asyncio.Event()
-    context.data[CTX_TG_HEARTBEAT_STOP] = stop_event
-    context.data[CTX_TG_HEARTBEAT_TASK] = asyncio.create_task(
-        _heartbeat_loop(context, stop_event, time.monotonic())
-    )
+    task = asyncio.create_task(_heartbeat_loop(context, stop_event, time.monotonic()))
+    _REGISTRY[key] = (task, stop_event)
 
 
 async def stop(context: AgentContext) -> None:
-    stop_event = context.data.pop(CTX_TG_HEARTBEAT_STOP, None)
-    if stop_event:
-        stop_event.set()
+    # Drop any legacy in-context references so stale entries cannot linger.
+    context.data.pop(CTX_TG_HEARTBEAT_STOP, None)
+    context.data.pop(CTX_TG_HEARTBEAT_TASK, None)
 
-    task = context.data.pop(CTX_TG_HEARTBEAT_TASK, None)
-    if task and not task.done():
+    entry = _REGISTRY.pop(_registry_key(context), None)
+    if not entry:
+        return
+    task, stop_event = entry
+    stop_event.set()
+    if not task.done():
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
