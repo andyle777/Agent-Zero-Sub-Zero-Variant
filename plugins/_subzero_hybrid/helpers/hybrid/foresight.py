@@ -28,6 +28,17 @@ RISK_VERBS = (
     "pay", "destroy", "wipe", "overwrite", "shutdown", "format",
 )
 
+# Risk verbs match on word boundaries only. A plain substring
+# match prices benign branches as irreversible actions —
+# "pay" inside "payload", "format" inside "information" —
+# which, stacked with size/modality pricing, can push a
+# legitimate branch under the prune threshold in a gated run
+# (verified in the 26 Dec 2026 patch round 2).
+_RISK_PATTERNS = {
+    verb: re.compile(r"\b" + re.escape(verb) + r"\b")
+    for verb in RISK_VERBS
+}
+
 # Modality price: an image branch costs more compute than a
 # text branch before anyone pays for either (design §6).
 MODALITY_COST = {"text": 0.0, "code": 0.05, "audio": 0.15,
@@ -144,7 +155,7 @@ class FeatureRanker:
             reasons.append(f"{modality} branch — modality priced at {cost:.2f}")
         lowered = task.lower()
         for verb in RISK_VERBS:
-            if verb in lowered:
+            if _RISK_PATTERNS[verb].search(lowered):
                 score -= 0.30
                 reasons.append(
                     f"irreversible action named ('{verb}') — priced as risk"
