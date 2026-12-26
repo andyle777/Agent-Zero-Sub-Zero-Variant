@@ -1,3 +1,33 @@
+# Agent Zero — Sub-Zero Variant
+
+**A customised fork of [Agent Zero](https://github.com/agent0ai/agent-zero), by Agent Zero, s.r.o.** Upstream Agent Zero is an open-source AI agent with its own Linux workspace — terminal, browser and desktop apps in a sandbox you can step into. This repository is Andy Le's Sub-Zero variant of it. The upstream project comes first here: everything below this front section is the upstream README, kept intact, and the upstream licence (MIT, copyright Agent Zero, s.r.o) is in `LICENSE`.
+
+## Andy's delta — the Sub-Zero variant
+
+- **Hybrid scaffold:** AGENT is the main mode, with FUSION / LLM / RLM as secondary modes.
+- **Synthesis SZ-1 to SZ-6:** outcome journaling, a frozen regression suite, and journal archive accounting, among the six items.
+- **SZ-2 is canonical:** Stage 3 repair is wired behind the `repair_enabled` flag and is **off by default**; the plan reports the flag state.
+- **S-4 fixed:** tree branch entries are recorded on the agent journal (`record_tree_journal()`), so pruned findings stay reachable.
+
+## Status
+
+- Current head: `cc24039a` on `main` — a true three-way merge of the synthesis and Stage-1/patch lines, per Andy's ruling that SZ-2 is canonical.
+- Test suites: **50 + 134, both green** at the merge.
+
+## How to run
+
+Follow the upstream Quick Start below (A0 Launcher for desktop, A0 Install for servers and shell access). The Sub-Zero additions need no extra setup: repair stays off unless `repair_enabled` is explicitly turned on.
+
+## Credits
+
+- **Agent Zero, s.r.o and the Agent Zero contributors** — the upstream project this fork is built on: [github.com/agent0ai/agent-zero](https://github.com/agent0ai/agent-zero). MIT licence, see `LICENSE`.
+- **Andy Le** — the Sub-Zero variant and the SZ-2 ruling.
+- **Samus** — merge, patch and verification work on this variant.
+
+---
+
+# Upstream README (Agent Zero, kept intact)
+
 <div align="center">
 
 <img src="docs/res/a0-vector-graphics/horizontal_banner.svg" alt="Agent Zero Banner" width="100%"/>
