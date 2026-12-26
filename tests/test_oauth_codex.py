@@ -1127,22 +1127,45 @@ def test_load_auth_serializes_refresh_across_processes(tmp_path):
     first = context.Process(target=_load_auth_in_process, args=process_args)
     second = context.Process(target=_load_auth_in_process, args=process_args)
 
-    first.start()
-    assert refresh_started.wait(timeout=2)
-    assert calls.get(timeout=2) == "refresh-0"
-    second.start()
-    with pytest.raises(queue.Empty):
-        calls.get(timeout=0.2)
+    def wait_for_refresh_signal(process):
+        # State-based wait: pass on the child's signal itself and fail fast
+        # if the child dies without signalling. The bound is only a hang
+        # guard -- a spawned interpreter's startup time is not a margin the
+        # child has to beat, so it must not decide the outcome.
+        deadline = time.monotonic() + 60
+        while not refresh_started.wait(timeout=0.1):
+            if not process.is_alive():
+                raise AssertionError(
+                    "child process exited with code "
+                    f"{process.exitcode} before starting the refresh"
+                )
+            if time.monotonic() >= deadline:
+                raise AssertionError("child process never started the refresh")
 
-    release_refresh.set()
-    first.join(timeout=3)
-    second.join(timeout=3)
+    try:
+        first.start()
+        wait_for_refresh_signal(first)
+        # The child queues the call before signalling, so the value is
+        # already queued here; the get cannot race child startup.
+        assert calls.get(timeout=5) == "refresh-0"
+        second.start()
+        with pytest.raises(queue.Empty):
+            calls.get(timeout=0.2)
 
-    assert first.exitcode == 0
-    assert second.exitcode == 0
-    with pytest.raises(queue.Empty):
-        calls.get(timeout=0.2)
-    assert sorted([results.get(timeout=2), results.get(timeout=2)]) == ["refresh-1", "refresh-1"]
+        release_refresh.set()
+        first.join(timeout=30)
+        second.join(timeout=30)
+
+        assert first.exitcode == 0
+        assert second.exitcode == 0
+        with pytest.raises(queue.Empty):
+            calls.get(timeout=0.2)
+        # Both children have exited, so both results are already queued.
+        assert sorted([results.get(timeout=5), results.get(timeout=5)]) == ["refresh-1", "refresh-1"]
+    finally:
+        for process in (first, second):
+            if process.is_alive():
+                process.terminate()
 
 
 def test_disconnect_auth_only_mutates_agent_zero_private_auth_file(tmp_path, monkeypatch):
@@ -1222,7 +1245,10 @@ def _load_auth_in_process(auth_path: str, refresh_started, release_refresh, call
     def refresh_tokens(refresh_token: str) -> dict[str, str]:
         calls.put(refresh_token)
         refresh_started.set()
-        assert release_refresh.wait(timeout=5)
+        # Hang guard only: the parent releases based on process state, and
+        # a short bound here could fire spuriously on a loaded machine
+        # while the parent is still starting the second child.
+        assert release_refresh.wait(timeout=30)
         return _rotated_tokens()
 
     codex.refresh_tokens = refresh_tokens

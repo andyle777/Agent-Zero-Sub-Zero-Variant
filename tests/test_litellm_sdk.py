@@ -25,6 +25,28 @@ ARGUMENTS = json.dumps({"q": "café"}, ensure_ascii=False)
 USAGE = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 
 
+_PROXY_ENV_VARS = (
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_from_ambient_proxy_env(monkeypatch):
+    """Run each test without the host's ambient proxy configuration.
+
+    These tests exercise the installed SDK against a loopback stub provider
+    and are hermetic by contract: no real keys, no external requests. The
+    HTTP clients the SDK builds read proxy variables from the environment,
+    and a host-exported proxy configuration can reroute loopback traffic or
+    fail to parse at client construction, which would break the loopback
+    contract for reasons unrelated to the SDK. monkeypatch restores the
+    variables after each test.
+    """
+    for name in _PROXY_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def provider():
     state = SimpleNamespace(replies=deque(), requests=[], headers=[])

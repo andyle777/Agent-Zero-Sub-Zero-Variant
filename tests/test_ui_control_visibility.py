@@ -127,7 +127,10 @@ function load(path, context = {}) {
     .replace(/export const store = createStore[^;]+;/, '')
     .replace(/export \{ store \};/, '');
   return vm.runInNewContext(source + '\nmodel;', {
-    console, createStore: (_, model) => model, ...context,
+    // The vm realm only gets ECMAScript intrinsics; the stores are browser
+    // code and are entitled to browser globals such as AbortController
+    // (used by the canvas store's rail drag), so provide them explicitly.
+    console, createStore: (_, model) => model, AbortController, ...context,
   });
 }
 const preferences = load('webui/components/sidebar/bottom/preferences/preferences-store.js');
@@ -137,7 +140,22 @@ preferences.registerUiControlVisibility('canvas:files');
 assert.equal(preferences.isUiControlVisible('canvas:files'), false);
 assert.equal(preferences.uiVisibilitySnapshot()['canvas:unavailable'].desktop, false);
 const local = new Map();
+// The canvas store registers its rail-drag listeners on the global with an
+// AbortController signal (and one on the drag handle). The harness records
+// them in one registry and honours signal-based removal, like a browser.
+const listeners = new Map();
+const addTestListener = (type, fn, options) => {
+  listeners.set(type, fn);
+  options?.signal?.addEventListener('abort', () => {
+    if (listeners.get(type) === fn) listeners.delete(type);
+  });
+};
+const removeTestListener = (type, fn) => {
+  if (listeners.get(type) === fn) listeners.delete(type);
+};
 const canvas = load('webui/components/canvas/right-canvas-store.js', {
+  addEventListener: addTestListener,
+  removeEventListener: removeTestListener,
   preferencesStore: preferences,
   chatsStore: { selected: 'test' },
   normalizeSurfaceId: id => String(id || ''),
@@ -176,18 +194,19 @@ assert.equal(canvas.railPosition, 0.02);
 canvas.railPosition = null;
 canvas.restore();
 assert.equal(canvas.railPosition, 0.02);
-const listeners = new Map();
 const handle = {
   closest: () => ({getBoundingClientRect: () => ({top: 200, height: 200})}),
   setPointerCapture() {},
-  addEventListener: (type, fn) => listeners.set(type, fn),
-  removeEventListener: type => listeners.delete(type),
+  hasPointerCapture: () => false,
+  releasePointerCapture() {},
+  addEventListener: addTestListener,
+  removeEventListener: removeTestListener,
 };
 canvas._rootElement = {getBoundingClientRect: () => ({top: 0, height: 800})};
 canvas.startRailDrag({button: 0, clientY: 210, pointerId: 1, currentTarget: handle, preventDefault() {}});
-listeners.get('pointermove')({clientY: -1000});
+listeners.get('pointermove')({clientY: -1000, pointerId: 1, buttons: 1});
 assert.equal(canvas.railPosition, 108 / 800);
-listeners.get('pointermove')({clientY: 2000});
+listeners.get('pointermove')({clientY: 2000, pointerId: 1, buttons: 1});
 assert.equal(canvas.railPosition, 692 / 800);
 listeners.get('lostpointercapture')();
 assert.equal(listeners.size, 0);

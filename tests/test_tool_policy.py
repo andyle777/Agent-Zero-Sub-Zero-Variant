@@ -852,7 +852,7 @@ async def test_browser_context_follows_profile_tool_policy(
     allowed = True
     await extension.execute(loop_data=loop_data)
     assert "currently open web browsers" in loop_data.extras_temporary["browser_context"]
-    runtime.call.assert_awaited_once_with("list")
+    runtime.call.assert_awaited_once_with("list", restore=False, touch=False)
 
 
 @pytest.mark.asyncio

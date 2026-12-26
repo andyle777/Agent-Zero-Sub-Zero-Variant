@@ -8,7 +8,12 @@ def test_shared_editor_file_routing_and_dirty_tabs():
     def model(path):
         source = Path(path).read_text()
         source = re.sub(r'^import\b[\s\S]*?;\n', '', source, flags=re.M)
-        return source.replace('export const store = createStore', 'const store = createStore')
+        source = source.replace('export const store = createStore', 'const store = createStore')
+        # The stores also export plain declarations (e.g. createFileBrowserView);
+        # the harness evaluates the module body, so any remaining declaration
+        # export must be neutralised or node rejects the script outright.
+        source = re.sub(r'^export ((?:async )?function |class |const |let |var )', r'\1', source, flags=re.M)
+        return source
 
     browser = model('webui/components/modals/file-browser/file-browser-store.js')
     editor = model('plugins/_editor/webui/editor-store.js')
@@ -19,6 +24,14 @@ const createStore = (_name, model) => model;
 const createFileTree = () => ({});
 const getNamespacedClient = () => ({ addHandlers() {} });
 const registerUrlHandler = () => {};
+// Platform globals the stores import from the WebUI shell; the harness
+// provides inert doubles so the module bodies can run without a browser.
+const getStore = () => undefined;
+const callJsonApi = async () => ({});
+const fetchApi = async () => ({});
+const formatDateTime = () => '';
+const setupFloatingSurfaceModalChrome = () => {};
+const placeSurfaceModalHeaderAction = () => {};
 const opened = [];
 const openLatestSurface = async (...args) => opened.push(args);
 const fileBrowserStore = (() => {

@@ -8,6 +8,28 @@ from plugins._a2a_chat.helpers.fasta2a_client import AgentConnection
 from plugins._a2a_chat.tools.a2a_chat import A2AChatTool
 
 
+_PROXY_ENV_VARS = (
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_from_ambient_proxy_env(monkeypatch):
+    """Run each test without the host's ambient proxy configuration.
+
+    AgentConnection builds a real httpx client, and httpx parses the
+    host's proxy variables at construction time; a host-exported proxy
+    configuration it cannot parse makes client construction fail before
+    any request exists. These tests exercise token/header behaviour over
+    mock transports and unroutable hosts, never a proxy, so they run
+    isolated from that configuration. monkeypatch restores the variables
+    after each test.
+    """
+    for name in _PROXY_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
 class _FakeLog:
     def log(self, **kwargs) -> dict:
         return kwargs
