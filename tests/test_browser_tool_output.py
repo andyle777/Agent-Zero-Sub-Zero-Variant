@@ -371,7 +371,19 @@ async def test_browser_worker_propagates_cancellation_and_waits_for_cleanup(monk
             cleaned.append(True)
 
     monkeypatch.setattr(runtime._core, "evaluate", work)
+
+    async def pending():
+        return len([task for task in asyncio.all_tasks() if task is not asyncio.current_task()])
+
+    monkeypatch.setattr(runtime._core, "state", pending)
     try:
+        # The worker loop always carries its own infrastructure tasks (the
+        # DeferredTask runner and the idle-cleanup loop), so the contract is
+        # not "zero tasks remain" but "the cancelled call leaves nothing
+        # behind": the task count must return to the baseline measured before
+        # the call. Poll for that state instead of asserting it at one
+        # instant, so the check passes on cleanup completing, not on timing.
+        baseline = await runtime.call("state")
         task = asyncio.create_task(runtime.call("evaluate"))
         await asyncio.wait_for(started, 1)
         task.cancel()
@@ -379,11 +391,13 @@ async def test_browser_worker_propagates_cancellation_and_waits_for_cleanup(monk
             await asyncio.wait_for(task, 2)
         assert cleaned == [True]
 
-        async def pending():
-            return len([task for task in asyncio.all_tasks() if task is not asyncio.current_task()])
-
-        monkeypatch.setattr(runtime._core, "state", pending)
-        assert await runtime.call("state") == 0
+        deadline = loop.time() + 5
+        while await runtime.call("state") != baseline:
+            if loop.time() >= deadline:
+                raise AssertionError(
+                    "cancelled browser call left tasks behind on the worker loop"
+                )
+            await asyncio.sleep(0.05)
     finally:
         runtime._worker.kill(terminate_thread=True)
 

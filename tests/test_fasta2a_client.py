@@ -145,8 +145,32 @@ def validate_token_format():
 
 
 @pytest.mark.asyncio
-async def test_server_connectivity():
+async def test_server_connectivity(monkeypatch):
     """Test basic server connectivity."""
+    # This is a live-server smoke check, not a unit test: it only means
+    # anything while an Agent Zero server is listening on localhost:50101.
+    # Skip honestly when there is none instead of failing in environments
+    # without a running server.
+    import socket
+
+    try:
+        with socket.create_connection(("127.0.0.1", 50101), timeout=1):
+            pass
+    except OSError:
+        pytest.skip(
+            "requires a running Agent Zero server at http://localhost:50101"
+        )
+
+    # The probe must reach the local server directly. Ambient proxy
+    # variables exported by the host are parsed by httpx at client
+    # construction and can break even loopback connections, so the probe
+    # runs without them.
+    for name in (
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
     try:
         import httpx
 
