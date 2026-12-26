@@ -9,7 +9,7 @@
 - `tools/behavior_adjustment.py` owns ruleset merge, normalization, and persistence.
 - `tools/behaviour_adjustment.py` re-exports the same implementation for legacy calls; shared tool policy checks both spellings and the old memory-plugin ID.
 - The tool logs its message as type `behavior_adjustment` with an `icon://psychology Adjusting behavior` headline; `extensions/webui/get_message_handler/` owns the `BEH` badge presentation and `extensions/webui/get_process_step_types/` registers the type.
-- `extensions/python/system_prompt/_20_behavior_prompt.py` owns rules injection at the front of the system prompt.
+- `extensions/python/system_prompt/_20_behavior_prompt.py` owns rules injection at the end of the system prompt.
 - `prompts/` owns the tool prompt, default ruleset, merge templates, update confirmation, and the rules system fragment.
 - `plugin.yaml` and `README.md` own metadata and docs.
 - `webui/thumbnail.jpg` owns the 256×256 plugin catalog artwork, kept below 20 KB.
@@ -18,7 +18,7 @@
 
 - Rules persist at `behavior.md` inside the memory subdirectory resolved by `plugins._memory.helpers.memory`; the cross-plugin import is intentional and matches the bundled cross-plugin helper precedent.
 - `normalize_ruleset` strips code fences and `!!!` markers, splits glued headings, dedupes structural lines case-insensitively, and collapses blank runs.
-- The system-prompt extension inserts at index 0; extension ordering by filename keeps this plugin's `_20_` file stable.
+- The system-prompt extension appends its section; extension ordering by filename runs this plugin's `_20_` file after the core sections and `_16_promptinclude`, so behaviour lands last and rule edits invalidate only the prompt tail.
 
 ## Work Guidance
 

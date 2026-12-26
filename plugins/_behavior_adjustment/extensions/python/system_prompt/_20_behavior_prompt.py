@@ -13,7 +13,7 @@ class BehaviorPrompt(Extension):
             return
 
         prompt = read_rules(self.agent)
-        system_prompt.insert(0, prompt)
+        system_prompt.append(prompt)
 
 
 def get_custom_rules_file(agent: Agent):
