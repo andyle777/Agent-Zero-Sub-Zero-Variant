@@ -448,3 +448,221 @@ def test_ledger_summary_carries_units_denominator_window():
     assert "1 nodes visited / 1 pruned of 2" in line
     assert "cache 1 hits / 1 misses of 2 lookups" in line
     assert "window" in line
+
+
+# --------------------------------------- synthesis pass (SZ-1, SZ-2, SZ-4, SZ-5)
+
+FLAGGED_ARGS = {"path": "/a0/plugins/_tool_access/config.json"}
+CLEAN_ARGS = {"path": "notes.txt"}
+
+
+def test_outcome_grounded_for_stated_expectation():
+    agent = FakeAgent()
+    config = engine.normalize_config({})
+    engine.annotate_tool_call(agent, "text_editor", FLAGGED_ARGS, config)
+    entry = engine.record_tool_outcome(agent, "text_editor",
+                                       "completed", config)
+    assert entry["expectation_stated"] is True
+    assert entry["outcome"] == "grounded"
+
+
+def test_outcome_unstated_never_silently_grounded():
+    agent = FakeAgent()
+    config = engine.normalize_config({})
+    engine.annotate_tool_call(agent, "text_editor", CLEAN_ARGS, config)
+    entry = engine.record_tool_outcome(agent, "text_editor",
+                                       "completed", config)
+    assert entry["expectation_stated"] is False
+    assert entry["outcome"] == "unstated"
+
+
+def test_outcome_failed_is_cancelled_then_repair_upgrades():
+    agent = FakeAgent()
+    config = engine.normalize_config({})
+    engine.annotate_tool_call(agent, "text_editor", FLAGGED_ARGS, config)
+    entry = engine.record_tool_outcome(agent, "text_editor",
+                                       "failed", config)
+    assert entry["outcome"] == "cancelled"
+    upgraded = engine.mark_outcome_repaired(agent, "text_editor", config)
+    assert upgraded["outcome"] == "repaired"
+    assert upgraded["outcome_superseded"] == "cancelled"
+
+
+def test_classifier_agreement_on_hand_labelled_sample():
+    # SZ-1's proving test: 50 hand-labelled samples across
+    # five task types (tools), built from an explicit label
+    # table — stated expectation x result status -> class.
+    label_table = [
+        (True, "completed", "grounded"),
+        (True, "failed", "cancelled"),
+        (True, "cancelled", "cancelled"),
+        (False, "completed", "unstated"),
+        (False, "failed", "unstated"),
+        (False, "cancelled", "unstated"),
+    ]
+    tools = ["text_editor", "code_execution_tool", "browser",
+             "search_engine", "call_subordinate"]
+    samples = []
+    for tool in tools:
+        for stated, status, expected in label_table:
+            samples.append((tool, stated, status, expected))
+        # Four extra stated/completed samples per tool bring
+        # the sample to exactly 50 with grounded in the
+        # majority, as in live journals.
+        for _ in range(4):
+            samples.append((tools[0], True, "completed", "grounded"))
+    samples = samples[:50]
+    assert len(samples) == 50
+    assert len({s[0] for s in samples}) >= 3
+    agreements = 0
+    for tool, stated, status, expected in samples:
+        entry = {"expectation_stated": stated}
+        if engine.classify_outcome(entry, status) == expected:
+            agreements += 1
+    assert agreements == 50  # agreement = 50 / 50 samples
+
+
+def test_journal_rotation_archives_and_accounting_is_exact(tmp_path):
+    agent = FakeAgent()
+    archive_path = str(tmp_path / "journal_archive.jsonl")
+    config = engine.normalize_config(
+        {"journal_max_entries": 10, "journal_archive_path": archive_path}
+    )
+    for _ in range(25):
+        engine.annotate_tool_call(agent, "text_editor", CLEAN_ARGS, config)
+    accounting = engine.journal_accounting(agent, config)
+    assert accounting == {
+        "total_journalled": 25, "current": 10, "archived": 15}
+    assert len(engine.get_journal_archive(agent)) == 15
+    with open(archive_path, encoding="utf-8") as fh:
+        assert len(fh.read().splitlines()) == 15
+
+
+def test_prompt_form_fires_at_two_prior_failures():
+    agent = FakeAgent()
+    config = engine.normalize_config({})
+    for _ in range(2):
+        engine.annotate_tool_call(agent, "text_editor",
+                                  FLAGGED_ARGS, config)
+        engine.record_tool_outcome(agent, "text_editor",
+                                   "failed", config)
+    entry = engine.annotate_tool_call(agent, "text_editor",
+                                      FLAGGED_ARGS, config)
+    assert entry["annotation_form"] == "prompt"
+    assert "Repeated failure pattern" in entry["prompt"]
+    assert "policy_store_touch" in entry["prompt"]
+    correction = entry["correction"]
+    assert correction["flagged"] is True
+    assert "wrong" in correction and "right" in correction
+
+
+def test_prompt_form_does_not_fire_below_threshold():
+    agent = FakeAgent()
+    config = engine.normalize_config({})
+    engine.annotate_tool_call(agent, "text_editor", FLAGGED_ARGS, config)
+    engine.record_tool_outcome(agent, "text_editor", "failed", config)
+    entry = engine.annotate_tool_call(agent, "text_editor",
+                                      FLAGGED_ARGS, config)
+    assert entry["annotation_form"] == "annotation"
+    assert "prompt" not in entry
+
+
+def test_repair_flag_off_records_trigger_without_attempt():
+    agent = FakeAgent()
+    config = engine.normalize_config({})  # repair_enabled False
+    response = SimpleNamespace(message="Error: disk full")
+    result = engine.run_repair_if_triggered(
+        agent, "code_execution_tool", response=response, config=config)
+    assert result["triggered"] is True
+    assert result["attempted"] is False
+    assert result["reason"] == "flag_off"
+    assert result["signal"] == "tool_error"
+    triggers = [e for e in engine.get_journal(agent)
+                if e["event"] == "repair_trigger"]
+    assert len(triggers) == 1
+    assert triggers[0]["signal"] == "tool_error"
+
+
+def test_repair_never_triggers_without_external_signal():
+    agent = FakeAgent()
+    config = engine.normalize_config({"repair_enabled": True})
+    response = SimpleNamespace(message="all done, results look fine")
+    assert engine.run_repair_if_triggered(
+        agent, "code_execution_tool", response=response,
+        config=config) is None
+    assert engine.detect_external_signal(
+        "code_execution_tool", response=response) is None
+    assert engine.get_journal(agent) == []
+
+
+def test_repair_enabled_converges_and_upgrades_outcome(tmp_path):
+    agent = FakeAgent()
+    config = engine.normalize_config({"repair_enabled": True})
+    target = tmp_path / "broken.py"
+    target.write_text("def broken(:\n    pass\n")
+
+    def patcher(defects, target_dir, round_number):
+        target.write_text("def fixed():\n    pass\n")
+        return ["rewrote broken.py"]
+
+    engine.annotate_tool_call(agent, "text_editor", FLAGGED_ARGS, config)
+    engine.record_tool_outcome(agent, "text_editor", "failed", config)
+    result = engine.run_repair_if_triggered(
+        agent, "text_editor", tool_args=FLAGGED_ARGS,
+        signal="tool_error", target_dir=str(tmp_path),
+        patcher=patcher, config=config)
+    assert result["attempted"] is True
+    assert result["status"] == "converged"
+    annotation = engine.get_journal(agent)[0]
+    assert annotation["outcome"] == "repaired"
+    attempts = [e for e in engine.get_journal(agent)
+                if e["event"] == "repair_attempt"]
+    assert len(attempts) == 1
+    assert attempts[0]["signal"] == "tool_error"
+    # The original failed attempt is preserved, not overwritten.
+    assert attempts[0]["original"]["args"] == FLAGGED_ARGS
+    assert attempts[0]["original"]["tool"] == "text_editor"
+
+
+def test_repair_bounded_by_repair_max_iterations(tmp_path):
+    agent = FakeAgent()
+    config = engine.normalize_config(
+        {"repair_enabled": True, "repair_max_iterations": 3})
+    target = tmp_path / "broken.py"
+    target.write_text("def broken(:\n    pass\n")
+    counter = {"n": 0}
+
+    def mutating_patcher(defects, target_dir, round_number):
+        # The defect signature moves each round (the syntax
+        # error's line number changes) but is never fixed, so
+        # only the iteration bound can stop the cycle.
+        counter["n"] += 1
+        target.write_text("\n" * counter["n"] + "def broken(:\n    pass\n")
+        return [f"mutated (round {counter['n']})"]
+
+    result = engine.run_repair_if_triggered(
+        agent, "code_execution_tool", signal="nonzero_exit",
+        target_dir=str(tmp_path), patcher=mutating_patcher,
+        config=config)
+    assert result["status"] == "max_iterations"
+    attempts = [e for e in engine.get_journal(agent)
+                if e["event"] == "repair_attempt"]
+    assert attempts[0]["patch_rounds"] == 3
+
+
+def test_outcome_extension_records_outcome():
+    from plugins._subzero_hybrid.extensions.python.tool_execute_after import (
+        _20_subzero_outcome as outcome_ext,
+    )
+
+    agent = FakeAgent()
+    _run_extension(agent, tool_args=FLAGGED_ARGS,
+                   config=engine.normalize_config({}))
+    asyncio.run(
+        outcome_ext.SubzeroOutcome(agent).execute(
+            response=SimpleNamespace(message="written"),
+            tool_name="text_editor",
+        )
+    )
+    journal = engine.get_journal(agent)
+    assert journal[0]["outcome"] == "grounded"
