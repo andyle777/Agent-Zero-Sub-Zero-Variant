@@ -26,6 +26,12 @@ from helpers.network import is_loopback_address
 ConnectionIdentity = tuple[str, str]  # (namespace, sid)
 
 
+# Application secret captured at namespace registration time so the
+# session-auth check below can derive the expected cookie value (#2138)
+# without a Flask application context.
+_app_secret: str | None = None
+
+
 def _ws_debug_enabled() -> bool:
     """Check A0_WS_DEBUG env var — lightweight, no heavy imports."""
     value = os.getenv("A0_WS_DEBUG", "").strip().lower()
@@ -401,8 +407,8 @@ def _check_security(handler_cls: type[WsHandler], ctx: _SecurityContext) -> dict
 
     if handler_cls.requires_auth():
         from helpers import login
-        user_pass_hash = login.get_credentials_hash()
-        if user_pass_hash and ctx.auth_hash != user_pass_hash:
+        expected_auth = login.get_session_auth_value(_app_secret)
+        if expected_auth and ctx.auth_hash != expected_auth:
             return {"code": "AUTH_REQUIRED", "error": "Authentication required"}
 
     if handler_cls.requires_csrf():
@@ -430,6 +436,8 @@ def register_ws_namespace(
     lock: ThreadLockType,
     manager: "WsManager | None" = None,
 ) -> None:
+    global _app_secret
+    _app_secret = webapp.secret_key
     from helpers.modules import load_classes_from_file
     from helpers import plugins, runtime
 

@@ -650,6 +650,14 @@ async def run_browser_calls(calls: list[dict[str, Any]], dispatch: Any) -> list[
     return results
 
 
+# Backstops for a dead or wedged worker event-loop thread (#1923): without
+# them, a call dispatched to a worker that will never run again awaits its
+# future forever and the cancellation cleanup is scheduled on the same dead
+# worker, so the agent turn can neither finish nor be cancelled.
+CALL_TIMEOUT_SECONDS = 120.0
+CANCEL_CLEANUP_TIMEOUT_SECONDS = 5.0
+
+
 class BrowserRuntime:
     def __init__(self, context_id: str):
         self.context_id = str(context_id)
@@ -657,6 +665,10 @@ class BrowserRuntime:
         self._worker = DeferredTask(thread_name=f"BrowserRuntime-{self.context_id}")
         self._closed = False
         self._worker.start_task(self._cleanup_loop)
+
+    def _worker_alive(self) -> bool:
+        thread = getattr(self._worker.event_loop_thread, "thread", None)
+        return bool(thread is not None and thread.is_alive())
 
     async def _cleanup_loop(self) -> None:
         while True:
@@ -680,6 +692,9 @@ class BrowserRuntime:
     ) -> Any:
         if self._closed and method != "close":
             raise RuntimeError("Browser runtime is closed.")
+
+        if not self._worker_alive():
+            raise RuntimeError("Browser worker event loop is not running.")
 
         running_task = None
 
@@ -706,22 +721,41 @@ class BrowserRuntime:
         future = self._worker.event_loop_thread.run_coroutine(runner())
         result = asyncio.wrap_future(future)
         try:
-            return await asyncio.shield(result)
+            return await asyncio.wait_for(
+                asyncio.shield(result), timeout=CALL_TIMEOUT_SECONDS
+            )
+        except asyncio.TimeoutError:
+            raise RuntimeError(
+                f"Browser runtime call '{method}' timed out after "
+                f"{CALL_TIMEOUT_SECONDS:g}s; the browser worker may be wedged."
+            ) from None
         except asyncio.CancelledError:
             async def cancel_and_wait():
                 if running_task is not None:
                     running_task.cancel()
                     await asyncio.gather(running_task, return_exceptions=True)
 
+            # The cleanup runs on the worker that may have just died; bound
+            # the wait so cancellation cannot be absorbed forever (#1923).
+            # Each pass awaits with the remaining budget as its own timeout:
+            # a bare shield await would never return on a dead worker and
+            # the deadline would never be re-checked.
             cleanup = asyncio.wrap_future(
                 self._worker.event_loop_thread.run_coroutine(cancel_and_wait())
             )
+            deadline = time.monotonic() + CANCEL_CLEANUP_TIMEOUT_SECONDS
             while not cleanup.done():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 try:
-                    await asyncio.shield(cleanup)
+                    await asyncio.wait_for(asyncio.shield(cleanup), timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
                 except asyncio.CancelledError:
                     pass
-            await asyncio.gather(result, return_exceptions=True)
+            if cleanup.done():
+                await asyncio.gather(result, return_exceptions=True)
             raise
 
     async def close(self, delete_profile: bool = False) -> None:

@@ -134,22 +134,51 @@ def test_loopback_rejects_none():
 
 
 # Auth
+#
+# Since #2138 the session cookie carries an HMAC of the credentials hash
+# keyed by the server secret (helpers.login.get_session_auth_value), never
+# the raw credentials hash itself. These tests pin the app secret the same
+# way namespace registration does in production.
+
+_TEST_SECRET = "test-secret"
+
+
+@pytest.fixture
+def _ws_app_secret(monkeypatch):
+    monkeypatch.setattr("helpers.ws._app_secret", _TEST_SECRET)
+
+
+def _derived_session_value() -> str:
+    from helpers import login
+
+    value = login.get_session_auth_value(_TEST_SECRET)
+    assert value is not None
+    return value
+
 
 @patch("helpers.login.get_credentials_hash", return_value="hashed123")
-def test_auth_passes_with_matching_hash(_mock):
-    result = _check_security(_AuthOnlyHandler, _ctx(auth_hash="hashed123"))
+def test_auth_passes_with_matching_hash(_mock, _ws_app_secret):
+    result = _check_security(_AuthOnlyHandler, _ctx(auth_hash=_derived_session_value()))
     assert result is None
 
 
 @patch("helpers.login.get_credentials_hash", return_value="hashed123")
-def test_auth_rejects_wrong_hash(_mock):
+def test_auth_rejects_raw_credentials_hash(_mock, _ws_app_secret):
+    """The raw credentials hash alone must not authenticate (#2138)."""
+    result = _check_security(_AuthOnlyHandler, _ctx(auth_hash="hashed123"))
+    assert result is not None
+    assert result["code"] == "AUTH_REQUIRED"
+
+
+@patch("helpers.login.get_credentials_hash", return_value="hashed123")
+def test_auth_rejects_wrong_hash(_mock, _ws_app_secret):
     result = _check_security(_AuthOnlyHandler, _ctx(auth_hash="wrong"))
     assert result is not None
     assert result["code"] == "AUTH_REQUIRED"
 
 
 @patch("helpers.login.get_credentials_hash", return_value="hashed123")
-def test_auth_rejects_missing_hash(_mock):
+def test_auth_rejects_missing_hash(_mock, _ws_app_secret):
     result = _check_security(_AuthOnlyHandler, _ctx(auth_hash=None))
     assert result is not None
     assert result["code"] == "AUTH_REQUIRED"

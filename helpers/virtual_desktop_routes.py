@@ -393,7 +393,8 @@ class VirtualDesktopGateway:
             session_data = serializer.loads(session_cookie.value)
         except Exception:
             return False
-        return session_data.get("authentication") == credentials_hash
+        expected_auth = login.get_session_auth_value(self.flask_app.secret_key)
+        return expected_auth is not None and session_data.get("authentication") == expected_auth
 
 
 def install_route_hooks() -> None:

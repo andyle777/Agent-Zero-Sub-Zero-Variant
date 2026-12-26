@@ -8,6 +8,7 @@ from typing import Union, Dict, Any
 from flask import (
     Request,
     Response,
+    current_app,
     jsonify,
     Flask,
     session,
@@ -177,10 +178,10 @@ def requires_auth(f):
     async def decorated(*args, **kwargs):
         from helpers import login
 
-        user_pass_hash = login.get_credentials_hash()
-        if not user_pass_hash:
+        expected_auth = login.get_session_auth_value(current_app.secret_key)
+        if not expected_auth:
             return await f(*args, **kwargs)
-        if session.get("authentication") != user_pass_hash:
+        if session.get("authentication") != expected_auth:
             return redirect(url_for("login_handler", next=get_current_request_next_url()))
         return await f(*args, **kwargs)
 

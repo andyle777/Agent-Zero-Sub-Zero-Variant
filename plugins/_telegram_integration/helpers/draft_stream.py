@@ -11,6 +11,7 @@ from plugins._telegram_integration.helpers.constants import (
     CTX_TG_CHAT_ID,
     CTX_TG_PROGRESS_LINES,
     CTX_TG_PROGRESS_MESSAGE_ID,
+    CTX_TG_REPLY_QUOTED,
     CTX_TG_REPLY_TO,
     CTX_TG_RESPONSE_LAST_UPDATE,
     CTX_TG_RESPONSE_MESSAGE_ID,
@@ -203,14 +204,17 @@ async def _ensure_response_message(context: AgentContext, text: str) -> int | No
     chat_id = context.data.get(CTX_TG_CHAT_ID)
     if not bot or not chat_id:
         return None
+    reply_to = _reply_to(context)
     sent_id = await tc.raw_send_text(
         bot.bot.token,
         int(chat_id),
         html,
-        reply_to_message_id=_reply_to(context),
+        reply_to_message_id=reply_to,
         parse_mode="HTML",
     )
     if sent_id:
+        if reply_to is not None:
+            mark_reply_quoted(context)
         context.data[CTX_TG_RESPONSE_MESSAGE_ID] = sent_id
         context.data[CTX_TG_RESPONSE_LAST_UPDATE] = time.time()
     return sent_id
@@ -280,12 +284,88 @@ def _bot_instance(context: AgentContext):
     return scopes.authorized_bot(context)
 
 
-def _reply_to(context: AgentContext) -> int | None:
-    value = context.data.get(CTX_TG_REPLY_TO)
+def reply_to_mode(context: AgentContext) -> str:
+    """Configured quoted-reply mode for the context's bot (#2030)."""
+    config = scopes.context_config(context) or {}
+    mode = str(config.get("reply_to_mode") or "all").strip().lower()
+    return mode if mode in {"all", "first", "off"} else "all"
+
+
+def queue_reply_to(context: AgentContext, message_id: int) -> None:
+    """Queue an incoming message as a reply target (#2126).
+
+    Targets are consumed oldest-first: a turn's reply quotes the message
+    that started the turn, not the most recent message that arrived while
+    the agent was still working on an earlier one.
+    """
+    try:
+        message_id = int(message_id)
+    except (TypeError, ValueError):
+        return
+    queue = context.data.get(CTX_TG_REPLY_TO)
+    if isinstance(queue, list):
+        queue = [item for item in queue if isinstance(item, int)]
+    elif queue:
+        try:
+            queue = [int(queue)]
+        except (TypeError, ValueError):
+            queue = []
+    else:
+        queue = []
+    if message_id not in queue:
+        queue.append(message_id)
+    context.data[CTX_TG_REPLY_TO] = queue
+
+
+def current_reply_to(context: AgentContext) -> int | None:
+    """The message the next outgoing reply should quote, honoring the mode."""
+    if reply_to_mode(context) == "off":
+        return None
+    queue = context.data.get(CTX_TG_REPLY_TO)
+    head = None
+    if isinstance(queue, list):
+        head = next((item for item in queue if isinstance(item, int)), None)
+    elif queue:
+        try:
+            head = int(queue)
+        except (TypeError, ValueError):
+            head = None
+    if head is None:
+        return None
+    if reply_to_mode(context) == "first" and context.data.get(CTX_TG_REPLY_QUOTED):
+        return None
+    return head
+
+
+def mark_reply_quoted(context: AgentContext) -> None:
+    """Record that this turn's outgoing reply carried the quote (#2030)."""
+    if reply_to_mode(context) == "first":
+        context.data[CTX_TG_REPLY_QUOTED] = True
+
+
+def consume_reply_to(context: AgentContext) -> int | None:
+    """Drop the oldest queued reply target at the end of a turn (#2126)."""
+    context.data.pop(CTX_TG_REPLY_QUOTED, None)
+    queue = context.data.get(CTX_TG_REPLY_TO)
+    if isinstance(queue, list):
+        head = next((item for item in queue if isinstance(item, int)), None)
+        remaining = [item for item in queue if isinstance(item, int)]
+        if head is not None:
+            remaining.remove(head)
+        if remaining:
+            context.data[CTX_TG_REPLY_TO] = remaining
+        else:
+            context.data.pop(CTX_TG_REPLY_TO, None)
+        return head
+    value = context.data.pop(CTX_TG_REPLY_TO, None)
     try:
         return int(value) if value else None
     except (TypeError, ValueError):
         return None
+
+
+def _reply_to(context: AgentContext) -> int | None:
+    return current_reply_to(context)
 
 
 def _tool_label(tool_name: str) -> str:

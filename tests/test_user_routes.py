@@ -52,7 +52,7 @@ def test_http_dispatches_contained_user_api_handler(tmp_path, monkeypatch) -> No
 
         assert client.get("/api/ping").status_code == 302
         with client.session_transaction() as session:
-            session["authentication"] = "credential-hash"
+            session["authentication"] = login.get_session_auth_value("test-secret")
             session["csrf_token"] = "csrf-token"
         response = client.get("/api/ping", headers={"X-CSRF-Token": "csrf-token"})
         assert response.status_code == 200
@@ -101,7 +101,7 @@ def test_existing_api_sources_keep_precedence(tmp_path, monkeypatch) -> None:
         register_api_route(app, threading.RLock())
         client = app.test_client()
         with client.session_transaction() as session:
-            session["authentication"] = "credential-hash"
+            session["authentication"] = login.get_session_auth_value("test-secret")
             session["csrf_token"] = "csrf-token"
         headers = {"X-CSRF-Token": "csrf-token"}
 

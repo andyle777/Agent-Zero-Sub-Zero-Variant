@@ -529,11 +529,15 @@ export const store = createStore("sidebarFolders", {
       if (drag.kind === "project") {
         if (drag.id !== project) await this.reorder("project", drag.id, project, target.side === "after", this.groups(kind));
       } else {
-        if (drag.kind === "chat" && drag.project !== project) await this.moveChat(drag.id, project);
+        // A cross-project drop is a move, not a re-sort (#2059): the reorder
+        // below only records the chat's position in the manual order list
+        // and must not switch the user's selected sorting to manual.
+        const movedProject = drag.kind === "chat" && drag.project !== project;
+        if (movedProject) await this.moveChat(drag.id, project);
         if (item?.id !== drag.id && (item || !drag.pinned)) {
           const rows = this.roots(kind);
           const anchor = item || rows.find((row) => row.id !== drag.id && (row.project?.name || "") === project && !this.isPinnedRow(kind, row));
-          await this.reorder(kind, drag.id, anchor?.id, !!item && target.side === "after", rows);
+          await this.reorder(kind, drag.id, anchor?.id, !!item && target.side === "after", rows, !movedProject);
         }
         if (!drag.pinned && !this.isOpen(kind, project)) this.toggleFolder(kind, project);
       }
@@ -544,13 +548,13 @@ export const store = createStore("sidebarFolders", {
     }
   },
 
-  async reorder(kind, id, target, after, rows) {
+  async reorder(kind, id, target, after, rows, selectManual = true) {
     const ids = [...new Set([...rows.map((row) => row.id), ...this.order[kind]])].filter((item) => item !== id);
     const index = target === undefined ? ids.length : ids.indexOf(target);
     ids.splice(index < 0 ? ids.length : index + Number(after), 0, id);
     const result = await callJsonApi(`/plugins/${PLUGIN}/layout`, { action: "save", kind, ids });
     this.order = result.order;
-    if (this.config.sort_by !== "manual") {
+    if (selectManual && this.config.sort_by !== "manual") {
       const config = { ...this.config, sort_by: "manual" };
       const saved = await callJsonApi("plugins", { action: "save_config", plugin_name: PLUGIN, settings: config });
       if (!saved.ok) throw new Error(saved.error || "Could not save manual sorting");

@@ -3225,7 +3225,11 @@ function updateProcessGroupHeader(group) {
   if (timeMetricEl && startTimestamp) {
     const date = new Date(parseFloat(startTimestamp) * 1000);
     const hour12 = getUserHour12();
+    // Show the date next to the time (#2063): a bare time is ambiguous when
+    // investigating older chats, e.g. scheduled-task runs from previous days.
     timeMetricEl.textContent = new Intl.DateTimeFormat(undefined, {
+      month: "short",
+      day: "numeric",
       hour: hour12 ? "numeric" : "2-digit",
       minute: "2-digit",
       hour12,

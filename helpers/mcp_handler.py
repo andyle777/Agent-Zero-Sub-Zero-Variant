@@ -1413,16 +1413,31 @@ class MCPClientBase(ABC):
         # PrintStyle(font_color="cyan").print(f"MCPClientBase ({self.server.name}): Starting 'update_tools' operation...")
 
         async def list_tools_op(current_session: ClientSession):
-            response: ListToolsResult = await current_session.list_tools()
-            with self.__lock:
-                self.tools = [
+            # Follow the tools/list pagination cursor: servers may page the
+            # catalogue at any page size, and tools past the first page must
+            # still reach the agent (#2129). The collected list is assigned
+            # atomically under the lock so readers never see a partial page.
+            collected: list[dict[str, Any]] = []
+            cursor: str | None = None
+            seen_cursors: set[str] = set()
+            while True:
+                response: ListToolsResult = await current_session.list_tools(
+                    cursor=cursor
+                )
+                collected.extend(
                     {
                         "name": tool.name,
                         "description": tool.description,
                         "input_schema": tool.inputSchema,
                     }
                     for tool in response.tools
-                ]
+                )
+                cursor = response.nextCursor
+                if not cursor or cursor in seen_cursors:
+                    break
+                seen_cursors.add(cursor)
+            with self.__lock:
+                self.tools = collected
                 self.error = ""
             PrintStyle(font_color="green").print(
                 f"MCPClientBase ({self.server.name}): Tools updated. Found {len(self.tools)} tools."

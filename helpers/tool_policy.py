@@ -14,6 +14,8 @@ from helpers.tool_actions import (
 
 
 PLUGIN_NAME = "_tool_access"
+# Agent.DATA_NAME_SUPERIOR, duplicated to avoid an import cycle with agent.py.
+SUPERIOR_DATA_KEY = "_superior"
 PROMPT_PREFIX = "agent.system.tool."
 PROMPT_SUFFIX = ".md"
 NON_CONFIGURABLE_TOOLS = frozenset({"response", "vision_load"})
@@ -203,7 +205,97 @@ def get_tool_actions(agent: Any, tool_name: str) -> ToolActions | None:
     return _actions_for_path(tool_id, path)
 
 
+def is_tool_access_config_path(path: str) -> bool:
+    """True when *path* resolves to a ``_tool_access`` policy config file.
+
+    The candidate is fully resolved (``~``, ``..`` and symlinks) before the
+    structural match, so obfuscated spellings of the policy store cannot
+    slip past writers that consult this predicate. The match is structural
+    -- a ``plugins/_tool_access/`` segment plus the plugin config filename --
+    so it covers profile, project and bundled locations alike.
+    """
+    if not path:
+        return False
+    resolved = os.path.realpath(os.path.expanduser(os.path.abspath(str(path))))
+    parts = [part for part in resolved.replace("\\", "/").split("/") if part]
+    if not parts or parts[-1] != plugins.CONFIG_FILE_NAME:
+        return False
+    return any(
+        parts[index] == "plugins" and parts[index + 1] == PLUGIN_NAME
+        for index in range(len(parts) - 1)
+    )
+
+
+def _superior_chain(agent: Any) -> list[Any]:
+    """Ancestor agents of *agent*, nearest first, via the superior link."""
+    chain: list[Any] = []
+    seen: set[int] = set()
+    current = agent
+    while current is not None and id(current) not in seen and len(chain) < 32:
+        seen.add(id(current))
+        get_data = getattr(current, "get_data", None)
+        if not callable(get_data):
+            break
+        try:
+            superior = get_data(SUPERIOR_DATA_KEY)
+        except Exception:
+            break
+        if superior is None:
+            break
+        chain.append(superior)
+        current = superior
+    return chain
+
+
 def resolve_tool(
+    agent: Any,
+    tool_name: str,
+    *,
+    canonical_id: str = "",
+    action: str | None = None,
+    tool_args: dict[str, Any] | None = None,
+    _policy: dict[str, Any] | None = None,
+) -> ToolPolicyDecision:
+    decision = _resolve_tool_own(
+        agent,
+        tool_name,
+        canonical_id=canonical_id,
+        action=action,
+        tool_args=tool_args,
+        _policy=_policy,
+    )
+    if not decision.allowed:
+        return decision
+    # A subordinate may not exceed its superiors: intersect the decision
+    # with every ancestor's custom policy (#2149). Inherit-mode ancestors
+    # impose nothing, matching their own semantics.
+    for ancestor in _superior_chain(agent):
+        ancestor_policy = get_policy(ancestor)
+        if ancestor_policy["mode"] != "custom":
+            continue
+        ancestor_decision = _resolve_tool_own(
+            ancestor,
+            tool_name,
+            canonical_id=canonical_id,
+            action=action,
+            tool_args=tool_args,
+            _policy=ancestor_policy,
+        )
+        if not ancestor_decision.allowed:
+            profile = str(
+                getattr(getattr(ancestor, "config", None), "profile", "") or "default"
+            )
+            return ToolPolicyDecision(
+                False,
+                decision.tool_id,
+                ancestor_decision.source,
+                ancestor_decision.mode,
+                f'blocked by superior profile "{profile}"',
+            )
+    return decision
+
+
+def _resolve_tool_own(
     agent: Any,
     tool_name: str,
     *,
@@ -229,7 +321,7 @@ def resolve_tool(
         return ToolPolicyDecision(True, tool_id, "inherited", "inherit")
 
     if tool_id == "plugin:_a0_connector:input_remote":
-        execution = resolve_tool(
+        execution = _resolve_tool_own(
             agent, "code_execution_remote",
             canonical_id="plugin:_a0_connector:code_execution_remote",
             action="terminal", _policy=policy,
@@ -237,6 +329,21 @@ def resolve_tool(
         if not execution.allowed:
             return ToolPolicyDecision(
                 False, tool_id, execution.source, execution.mode, "requires code_execution_remote:terminal"
+            )
+
+    if tool_id == "plugin:_code_execution:input":
+        # The local input tool forwards keystrokes into a terminal through
+        # code_execution_tool internally, bypassing the extension pipeline;
+        # it is a capability alias of code execution (#2151), exactly like
+        # its remote sibling above.
+        execution = _resolve_tool_own(
+            agent, "code_execution_tool",
+            canonical_id="plugin:_code_execution:code_execution_tool",
+            action="terminal", _policy=policy,
+        )
+        if not execution.allowed:
+            return ToolPolicyDecision(
+                False, tool_id, execution.source, execution.mode, "requires code_execution_tool:terminal"
             )
 
     policy_ids = {tool_id, *LEGACY_TOOL_IDS.get(tool_id, ())}

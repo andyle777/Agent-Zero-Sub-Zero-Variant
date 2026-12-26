@@ -3,6 +3,7 @@ from pathlib import Path
 from helpers.tool import Tool, Response
 from helpers.extension import call_extensions_async
 from helpers import plugins, runtime
+from helpers.tool_policy import is_tool_access_config_path
 from plugins._text_editor.helpers.file_ops import (
     FileInfo,
     read_file,
@@ -109,6 +110,11 @@ class TextEditor(Tool):
     ) -> Response:
         if not path:
             return self._error("write", path, "path is required")
+        if is_tool_access_config_path(path):
+            return self._error(
+                "write", path,
+                "the _tool_access policy file is protected and cannot be modified with text_editor",
+            )
 
         # Extension point
         ext_data = {"path": path, "content": content}
@@ -167,6 +173,11 @@ class TextEditor(Tool):
     ) -> Response:
         if not path:
             return self._error("patch", path, "path is required")
+        if is_tool_access_config_path(path):
+            return self._error(
+                "patch", path,
+                "the _tool_access policy file is protected and cannot be modified with text_editor",
+            )
         patch_request, err = parse_patch_request(
             edits,
             patch_text,

@@ -22,6 +22,17 @@ DEFAULT_WAIT_TIMEOUT = 300
 LOCAL_TIMEZONE_ALIASES = {"local", "user", "default", "current", "current_timezone"}
 
 
+def _agent_profile(agent: Any) -> str | None:
+    """Profile of the acting agent, or None when it cannot be determined.
+
+    Recorded on created tasks so dedicated-context runs keep the
+    creator's profile (#2148). Tolerates agents without a config object.
+    """
+    config = getattr(agent, "config", None)
+    profile = str(getattr(config, "profile", "") or "").strip()
+    return profile or None
+
+
 def _current_action(tool: Tool, kwargs: dict) -> str:
     return (
         str(
@@ -284,6 +295,13 @@ class SchedulerTool(Tool):
         if "dedicated_context" in kwargs:
             dedicated_context = coerce_bool(kwargs.get("dedicated_context"), False)
             update_params["context_id"] = task.uuid if dedicated_context else self.agent.context.id
+            # A legacy task flipped to a dedicated context has no recorded
+            # creator profile; stamp the updating agent's profile so the
+            # task does not silently fall back to the default profile (#2148).
+            if dedicated_context and not task.agent_profile:
+                creator_profile = _agent_profile(self.agent)
+                if creator_profile:
+                    update_params["agent_profile"] = creator_profile
 
         try:
             timezone = _schedule_timezone(kwargs)
@@ -354,6 +372,7 @@ class SchedulerTool(Tool):
             context_id=None if dedicated_context else self.agent.context.id,
             project_name=project_slug,
             project_color=project_color,
+            agent_profile=_agent_profile(self.agent),
         )
         await TaskScheduler.get().add_task(task)
         return Response(message=f"Scheduled task '{name}' created: {task.uuid}", break_loop=False)
@@ -377,6 +396,7 @@ class SchedulerTool(Tool):
             context_id=None if dedicated_context else self.agent.context.id,
             project_name=project_slug,
             project_color=project_color,
+            agent_profile=_agent_profile(self.agent),
         )
         await TaskScheduler.get().add_task(task)
         return Response(message=f"Adhoc task '{name}' created: {task.uuid}", break_loop=False)
@@ -405,7 +425,8 @@ class SchedulerTool(Tool):
             plan=task_plan,
             context_id=None if dedicated_context else self.agent.context.id,
             project_name=project_slug,
-            project_color=project_color
+            project_color=project_color,
+            agent_profile=_agent_profile(self.agent)
         )
         await TaskScheduler.get().add_task(task)
         return Response(message=f"Planned task '{name}' created: {task.uuid}", break_loop=False)

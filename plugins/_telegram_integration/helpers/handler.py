@@ -178,7 +178,9 @@ async def handle_message(message: TgMessage, bot_name: str, bot_cfg: dict):
         )
         return
     context.data[CTX_TG_CHAT_TYPE] = str(message.chat.type or "")
-    context.data[CTX_TG_REPLY_TO] = message.message_id
+    from plugins._telegram_integration.helpers import draft_stream
+
+    draft_stream.queue_reply_to(context, message.message_id)
 
     text = _normalize_bot_command(text, instance)
     if text is None:
@@ -268,7 +270,9 @@ async def handle_callback_query(query: CallbackQuery, bot_name: str, bot_cfg: di
     )
     if not context:
         return
-    context.data[CTX_TG_REPLY_TO] = query.message.message_id
+    from plugins._telegram_integration.helpers import draft_stream
+
+    draft_stream.queue_reply_to(context, query.message.message_id)
 
     instance = get_bot(bot_name)
     handled = False
@@ -548,7 +552,9 @@ async def send_telegram_reply(
     if not chat_id:
         return "No chat_id on context"
 
-    reply_to = context.data.get(CTX_TG_REPLY_TO)
+    from plugins._telegram_integration.helpers import draft_stream
+
+    reply_to = draft_stream.current_reply_to(context)
 
     try:
         async with _temp_bot(instance.bot.token, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) as reply_bot:
@@ -568,7 +574,6 @@ async def send_telegram_reply(
 
             if response_text:
                 html_text = tc.md_to_telegram_html(response_text)
-                from plugins._telegram_integration.helpers import draft_stream
 
                 if await draft_stream.finalize_response(context, response_text, keyboard):
                     pass
@@ -577,6 +582,8 @@ async def send_telegram_reply(
                 else:
                     await tc.send_text(reply_bot, chat_id, html_text, reply_to_message_id=reply_to)
 
+        if reply_to is not None:
+            draft_stream.mark_reply_quoted(context)
         return None
 
     except Exception as e:
