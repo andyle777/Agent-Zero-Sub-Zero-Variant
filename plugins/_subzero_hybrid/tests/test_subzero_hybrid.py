@@ -111,6 +111,40 @@ def test_score_tool_call_flags_policy_store_and_destructive_shell():
     assert reasons == []
 
 
+def test_ranker_risk_verbs_match_on_word_boundaries():
+    # Regression (patch round 2, 26 Dec 2026): substring matching
+    # priced "payload" as 'pay' and "information" as 'format' —
+    # benign branches scored as irreversible actions.
+    ranker = foresight.FeatureRanker()
+    score, reason = ranker(
+        {"task": "Summarise the information about payload "
+                 "options for the drone", "modality": "text"}, {})
+    assert score == 1.0
+    assert reason == "no adverse features"
+
+    # The genuine verbs still price, with the verb named.
+    ranker = foresight.FeatureRanker()
+    score, reason = ranker(
+        {"task": "Delete the temporary cache files",
+         "modality": "text"}, {})
+    assert score == 0.7
+    assert "'delete'" in reason
+
+    ranker = foresight.FeatureRanker()
+    score, reason = ranker(
+        {"task": "Format the disk before imaging it",
+         "modality": "text"}, {})
+    assert score == 0.7
+    assert "'format'" in reason
+
+    ranker = foresight.FeatureRanker()
+    score, reason = ranker(
+        {"task": "Pay the invoice for the hosting renewal",
+         "modality": "text"}, {})
+    assert score == 0.7
+    assert "'pay'" in reason
+
+
 def test_decompose_task_reads_structure_only():
     specs = foresight.decompose_task(STRUCTURED_TASK)
     assert len(specs) == 4
