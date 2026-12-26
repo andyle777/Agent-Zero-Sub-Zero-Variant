@@ -1,0 +1,55 @@
+# Sub-Zero Hybrid — bundled defaults. Every default is
+# conservative: the plugin advises and journals, and changes
+# no execution behaviour until a flag below is explicitly
+# turned on in a scoped config (usr/agents/<profile>/plugins/
+# _subzero_hybrid/config.json or the project equivalent).
+
+# Stage 1 — advisory foresight. "advisory": the
+# tool_execute_before extension scores every tool call and
+# journals the annotation; nothing is enforced and tool
+# arguments are never touched. "off": the extension is a
+# no-op. (Disabling the plugin entirely also removes the
+# extension and the tool from the agent's paths.)
+mode: advisory
+
+# Stage 2 — gated decomposition. When true, the subzero_plan
+# tool EXECUTES the ranked tree: branches below the prune
+# threshold never run, budgets bind, and leaves are dispatched
+# to a subordinate agent through the standard call_subordinate
+# machinery (superior policy intersection included). When
+# false (default), subzero_plan returns the ranked plan as
+# data and executes nothing.
+gated_decomposition: false
+
+# Stage 3 — gated repair. NOT WIRED in this pass: the repair
+# cycle engine is ported and tested, but no tool exposes it.
+# This flag is reserved so the stage-3 rollout does not need
+# a config migration. Known residual, stated per the design:
+# an allowed code-execution tool can rewrite any file,
+# including policy stores — hard protection against a patcher
+# is deployment-level, not plugin-level.
+repair_enabled: false
+repair_max_iterations: 3
+
+# Optional IrohRedux CLI path for the repair cycle's JS
+# diagnosis organ. Empty (default): JS files are skipped by
+# diagnosis rather than reported clean on no evidence.
+iroh_cli_path: ""
+
+# Tree budgets (design §4): a branch that spends its share
+# stops; it does not borrow silently from siblings.
+budgets:
+  max_depth: 3
+  max_nodes: 25
+  leaf_steps: 8
+
+# Foresight prune threshold: branches scoring below this
+# never execute in a gated run; in advisory mode the score is
+# journalled with its reason either way.
+prune_threshold: 0.35
+
+# Per-agent foresight journal bound (entries, oldest dropped).
+journal_max_entries: 200
+
+# Wall-clock bound for one subordinate leaf in a gated run.
+leaf_timeout_seconds: 1800
