@@ -265,6 +265,13 @@ _TOOL_DSML_PARAMETER = re.compile(
     rf'<｜DSML｜\s*parameter name="({_TOOL_NAME})" string="(true|false)">'
     r'(.*?)</｜DSML｜\s*parameter>', re.DOTALL,
 )
+_TOOL_INVOKE_OPEN = re.compile(rf'<invoke name="({_TOOL_NAME})">')
+_TOOL_INVOKE_PARAMETER = re.compile(rf'<parameter name="({_TOOL_NAME})">')
+_TOOL_INVOKE_BLOCK = re.compile(
+    rf'<invoke name="{_TOOL_NAME}">.*?</invoke>', re.DOTALL
+)
+_TOOL_INVOKE_HEAD = re.compile(r"<invoke(?=[\s>]|$)")
+_TOOL_FENCE_OPEN = re.compile(r"(?:`{3,}|~{3,})[^\n]*\n")
 _TOOL_CANONICAL_MARKER = re.compile(r"""(?:["'`]?\btool_(?:name|args)["'`]?)\s*:""")
 _TOOL_CODE = re.compile(
     r"(?m)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[ \t]*(?:\n|$)|\Z)"
@@ -427,6 +434,74 @@ def _leaked_dsml_call(text: str) -> dict[str, Any]:
     return {"tool_name": call.group(2), "tool_args": args}
 
 
+def _leaked_invoke_request(text: str) -> dict[str, Any]:
+    """Parse the first complete Anthropic <invoke> call in a reply.
+
+    Relaxed recovery (#2066): the caller guarantees the reply starts
+    with the call (one leading code fence already unwrapped). Only
+    the first complete call is recovered; everything after it —
+    repeats, further calls, notes, fabricated tool results — is
+    dropped. Parameters parse in document order, so a value may
+    contain markup such as </invoke>; a value ends only at its own
+    </parameter>. When the reply holds more than one complete call,
+    the total rides along as call_count metadata so the recovery
+    stays auditable next to the preserved raw response.
+    """
+    opening = _TOOL_INVOKE_OPEN.match(text)
+    if opening is None:
+        if ">" not in text:
+            raise EOFError("incomplete_invoke_header")
+        raise ValueError("invalid_invoke_header")
+    args: dict[str, Any] = {}
+    position = opening.end()
+    while True:
+        while position < len(text) and text[position].isspace():
+            position += 1
+        if text.startswith("</invoke>", position):
+            end = position + len("</invoke>")
+            break
+        tail = text[position:]
+        if not tail or "</invoke>".startswith(tail) or "<parameter".startswith(tail):
+            raise EOFError("incomplete_invoke")
+        parameter = _TOOL_INVOKE_PARAMETER.match(text, position)
+        if parameter is None:
+            if tail.startswith("<parameter") and ">" not in tail:
+                raise EOFError("incomplete_parameter_header")
+            raise ValueError("invalid_parameter_markup")
+        close = text.find("</parameter>", parameter.end())
+        if close < 0:
+            if "</invoke>" in text[parameter.end() :]:
+                raise ValueError("unclosed_parameter")
+            raise EOFError("incomplete_parameter")
+        key = parameter.group(1)
+        if key in args:
+            raise ValueError("ambiguous_parameter")
+        args[key] = _coerce_tool_parameter(text[parameter.end() : close])
+        position = close + len("</parameter>")
+    request: dict[str, Any] = {"tool_name": opening.group(1), "tool_args": args}
+    total = 1 + len(_TOOL_INVOKE_BLOCK.findall(text[end:]))
+    if total > 1:
+        request["call_count"] = total
+    return request
+
+
+def _invoke_candidate_text(text: str) -> str | None:
+    """Return the text to parse for a leading <invoke> call, if any.
+
+    The call must start the reply, optionally inside one leading
+    code fence; leading prose, or a fence holding anything else
+    first, leaves the reply to the normal classification.
+    """
+    if _TOOL_INVOKE_HEAD.match(text):
+        return text
+    fence = _TOOL_FENCE_OPEN.match(text)
+    if fence is not None:
+        rest = text[fence.end() :]
+        if _TOOL_INVOKE_HEAD.match(rest):
+            return rest
+    return None
+
+
 def _leaked_call_candidate(text: str) -> Any:
     if text.startswith("<｜DSML｜"):
         return _leaked_dsml_call(text)
@@ -500,6 +575,22 @@ def extract_leaked_tool_request(response: str) -> tuple[str, dict[str, Any] | No
         return "clean", None
     if text == "<tool_call":
         return "truncated", None
+
+    # Anthropic <invoke> replies follow their own relaxed rules
+    # (#2066); they must be parsed before the generic standalone
+    # check, which does not consider them standalone.
+    invoke_text = _invoke_candidate_text(text)
+    if invoke_text is not None:
+        try:
+            request = _leaked_invoke_request(invoke_text)
+        except EOFError:
+            return "truncated", None
+        except (ValueError, RecursionError):
+            return "rejected", None
+        name = request["tool_name"]
+        if not isinstance(name, str) or not name or name != name.strip():
+            return "rejected", None
+        return "call", request
 
     # Parse the outer envelope before masking code inside argument strings.
     standalone = text.startswith(("<tool_call>", "<function=", "<｜DSML｜", "{", "["))

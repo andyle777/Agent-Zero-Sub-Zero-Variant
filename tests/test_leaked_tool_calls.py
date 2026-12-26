@@ -292,3 +292,114 @@ def test_multiple_native_calls_are_rejected_as_a_whole():
 )
 def test_multiple_dirty_canonical_calls_cannot_reach_plugin_repair(text):
     assert extract_leaked_tool_request(text)[0] == "rejected"
+
+
+INVOKE_EXAMPLE = '<invoke name="x"><parameter name="a">1</parameter></invoke>'
+
+
+def test_recovers_single_clean_invoke_call():
+    assert extract_tool_request(INVOKE_EXAMPLE) is None
+    assert extract_leaked_tool_request(INVOKE_EXAMPLE) == (
+        "call", {"tool_name": "x", "tool_args": {"a": 1}}
+    )
+
+
+def test_recovers_invoke_without_parameters():
+    assert extract_leaked_tool_request('<invoke name="x"></invoke>') == (
+        "call", {"tool_name": "x", "tool_args": {}}
+    )
+
+
+def test_invoke_parameters_preserve_text_and_coerce_only_intact_tokens():
+    status, request = extract_leaked_tool_request(
+        '<invoke name="x"><parameter name="data">{"a":1}</parameter>'
+        "<parameter name=\"text\">  hello world\n</parameter>"
+        "<parameter name=\"enabled\">true</parameter></invoke>"
+    )
+    assert status == "call"
+    assert request["tool_args"] == {
+        "data": {"a": 1},
+        "text": "  hello world\n",
+        "enabled": True,
+    }
+
+
+@pytest.mark.parametrize("fence", ["```xml", "```", "~~~xml"])
+def test_recovers_invoke_call_inside_one_leading_code_fence(fence):
+    text = f"{fence}\n{INVOKE_EXAMPLE}\n```"
+    assert extract_leaked_tool_request(text) == (
+        "call", {"tool_name": "x", "tool_args": {"a": 1}}
+    )
+
+
+def test_recovers_first_invoke_and_drops_a_self_correction_note():
+    text = INVOKE_EXAMPLE + "\nWait, I must output only JSON."
+    assert extract_leaked_tool_request(text) == (
+        "call", {"tool_name": "x", "tool_args": {"a": 1}}
+    )
+
+
+def test_recovers_first_of_repeated_identical_invokes():
+    text = INVOKE_EXAMPLE + "\nLet me try again.\n" + INVOKE_EXAMPLE
+    assert extract_leaked_tool_request(text) == (
+        "call", {"tool_name": "x", "tool_args": {"a": 1}, "call_count": 2}
+    )
+
+
+def test_recovers_first_of_several_different_invokes():
+    text = (
+        INVOKE_EXAMPLE
+        + '<invoke name="y"><parameter name="b">2</parameter></invoke>'
+    )
+    assert extract_leaked_tool_request(text) == (
+        "call", {"tool_name": "x", "tool_args": {"a": 1}, "call_count": 2}
+    )
+
+
+def test_fabricated_tool_result_after_invoke_is_dropped():
+    text = (
+        INVOKE_EXAMPLE
+        + '\n<tool_result name="x">Permission denied</tool_result>'
+        + "\nThe command failed, so I will explain instead."
+    )
+    status, request = extract_leaked_tool_request(text)
+    assert status == "call"
+    assert request == {"tool_name": "x", "tool_args": {"a": 1}}
+
+
+def test_invoke_parameter_value_may_contain_markup():
+    text = (
+        '<invoke name="x"><parameter name="code">'
+        "rg -c '</invoke>' chat.json"
+        "</parameter></invoke>"
+    )
+    assert extract_leaked_tool_request(text) == (
+        "call",
+        {"tool_name": "x", "tool_args": {"code": "rg -c '</invoke>' chat.json"}},
+    )
+
+
+@pytest.mark.parametrize(
+    "text,status",
+    [
+        ("Here is the call: " + INVOKE_EXAMPLE, "rejected"),
+        (f"Use `{INVOKE_EXAMPLE}` to call a tool.", "quoted"),
+        ('<invoke name="x"><parameter name="a">half', "truncated"),
+        ('<invoke name="x">', "truncated"),
+        ('<invoke name="x"><parameter name="a">1</parameter>', "truncated"),
+        ('<invoke name="x"><parameter name="a">1</parameter><parameter na', "truncated"),
+        (
+            '<invoke name="x"><parameter name="a">1</parameter>'
+            '<parameter name="a">2</parameter></invoke>',
+            "rejected",
+        ),
+        (
+            '<invoke name="x">unparsed<parameter name="a">1</parameter></invoke>',
+            "rejected",
+        ),
+        ('<invoke name="x"><parameter name="a">1</invoke>', "rejected"),
+        ('<invoke name="x"><parameter name="a">1</parameter></invoke', "truncated"),
+    ],
+)
+def test_invoke_rejects_leading_prose_and_malformed_calls(text, status):
+    assert extract_leaked_tool_request(text) == (status, None)

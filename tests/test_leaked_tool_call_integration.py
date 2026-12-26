@@ -771,3 +771,24 @@ def test_existing_tool_is_not_converted_unless_offered(monkeypatch, mode):
     assert not data.get("skip_default_processing")
     assert result.response == text
     assert not agent.history and not agent.warnings
+
+
+
+def test_invoke_recovery_flows_through_the_result_hook():
+    agent = FakeAgent()
+    text = '<invoke name="x"><parameter name="a">1</parameter></invoke>'
+    result = LLMResult.from_chat(response=text)
+    data = run_hooks(agent, result, doctor=False)
+    assert data["raw_response"] == text
+    assert json.loads(result.response) == {"tool_name": "x", "tool_args": {"a": 1}}
+    assert agent.logs
+
+
+def test_invoke_for_an_unoffered_tool_is_not_recovered():
+    agent = FakeAgent()
+    text = '<invoke name="missing"><parameter name="a">1</parameter></invoke>'
+    result = LLMResult.from_chat(response=text)
+    data = run_hooks(agent, result, doctor=False)
+    assert "raw_response" not in data
+    assert result.response == text
+    assert not agent.logs
