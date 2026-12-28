@@ -15,6 +15,7 @@ The `da4fbd37` follow-up is documentation-only. The repair path remains opt-in (
 
 - Merged code baseline: `cc24039a` on `main` — a true three-way merge of the synthesis and Stage-1/patch lines, per Andy's ruling that SZ-2 is canonical.
 - Test suites: **50 + 134, both green** at the merge.
+- Later full-suite run (recorded 28 Dec 2026): **680 passed / 1 skipped / 1 xfailed** across both suites. The figures above are the merge-time denominator; this line is the later full run, and the two are not interchangeable.
 
 ## How to run
 
