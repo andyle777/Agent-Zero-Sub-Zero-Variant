@@ -11,7 +11,9 @@
 
 ## Status
 
-- Current head: `cc24039a` on `main` — a true three-way merge of the synthesis and Stage-1/patch lines, per Andy's ruling that SZ-2 is canonical.
+The `da4fbd37` follow-up is documentation-only. The repair path remains opt-in (`repair_enabled`, default off); the suites below are recorded merge-pass results, not a new upstream release.
+
+- Merged code baseline: `cc24039a` on `main` — a true three-way merge of the synthesis and Stage-1/patch lines, per Andy's ruling that SZ-2 is canonical.
 - Test suites: **50 + 134, both green** at the merge.
 
 ## How to run
