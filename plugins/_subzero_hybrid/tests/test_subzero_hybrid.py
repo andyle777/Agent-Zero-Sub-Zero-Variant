@@ -23,6 +23,8 @@ Covers the rollout contract for stages 1-2:
 
 import asyncio
 import copy
+import hashlib
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -809,9 +811,80 @@ def test_repair_enabled_converges_and_upgrades_outcome(tmp_path):
                 if e["event"] == "repair_attempt"]
     assert len(attempts) == 1
     assert attempts[0]["signal"] == "tool_error"
-    # The original failed attempt is preserved, not overwritten.
-    assert attempts[0]["original"]["args"] == FLAGGED_ARGS
-    assert attempts[0]["original"]["tool"] == "text_editor"
+    # The original failed attempt is preserved by reference,
+    # not overwritten — and never in raw form (P1): argument
+    # keys plus a SHA-256 digest + byte length per value.
+    original = attempts[0]["original"]
+    assert original["tool"] == "text_editor"
+    expected_value = FLAGGED_ARGS["path"].encode("utf-8")
+    assert original["args"] == {
+        "keys": ["path"],
+        "values": {"path": {
+            "sha256": hashlib.sha256(expected_value).hexdigest(),
+            "bytes": len(expected_value),
+        }},
+    }
+    assert FLAGGED_ARGS["path"] not in json.dumps(attempts[0])
+    assert "result_excerpt" not in original
+
+
+def test_repair_journal_never_archives_raw_payloads(tmp_path):
+    # P1 canary: a distinctive raw argument value (and a raw
+    # result payload) must appear NOWHERE — not in the working
+    # journal, not in the in-memory archive, and not in the
+    # SZ-4 append-only JSONL archive file — while the repair
+    # attempt stays identifiable by keys + digest + length.
+    canary_arg = "CANARY-ARG-P1-9d41c7e2-raw-payload"
+    canary_result = "CANARY-RESULT-P1-5b08a1f6-raw-payload"
+    agent = FakeAgent()
+    archive_path = str(tmp_path / "journal_archive.jsonl")
+    config = engine.normalize_config({
+        "repair_enabled": True,
+        "journal_max_entries": 3,
+        "journal_archive_path": archive_path,
+    })
+    target = tmp_path / "broken.py"
+    target.write_text("def broken(:\n    pass\n")
+
+    def patcher(defects, target_dir, round_number):
+        target.write_text("def fixed():\n    pass\n")
+        return ["rewrote broken.py"]
+
+    result = engine.run_repair_if_triggered(
+        agent, "text_editor",
+        tool_args={"payload": canary_arg, "path": "notes.txt"},
+        response=SimpleNamespace(message=canary_result),
+        signal="tool_error", target_dir=str(tmp_path),
+        patcher=patcher, config=config)
+    assert result["status"] == "converged"
+    # Force rotation so the repair_attempt entry is archived.
+    for _ in range(10):
+        engine.annotate_tool_call(agent, "text_editor",
+                                  CLEAN_ARGS, config)
+    entries = (engine.get_journal(agent)
+               + engine.get_journal_archive(agent))
+    attempts = [e for e in entries if e["event"] == "repair_attempt"]
+    assert len(attempts) == 1
+    original = attempts[0]["original"]
+    assert original["args"]["keys"] == ["path", "payload"]
+    canary_bytes = canary_arg.encode("utf-8")
+    assert original["args"]["values"]["payload"] == {
+        "sha256": hashlib.sha256(canary_bytes).hexdigest(),
+        "bytes": len(canary_bytes),
+    }
+    result_bytes = canary_result.encode("utf-8")
+    assert original["result_digest"] == {
+        "sha256": hashlib.sha256(result_bytes).hexdigest(),
+        "bytes": len(result_bytes),
+    }
+    blob = json.dumps(entries)
+    assert canary_arg not in blob
+    assert canary_result not in blob
+    with open(archive_path, encoding="utf-8") as fh:
+        archive_text = fh.read()
+    assert archive_text  # rotation did persist entries
+    assert canary_arg not in archive_text
+    assert canary_result not in archive_text
 
 
 def test_repair_bounded_by_repair_max_iterations(tmp_path):

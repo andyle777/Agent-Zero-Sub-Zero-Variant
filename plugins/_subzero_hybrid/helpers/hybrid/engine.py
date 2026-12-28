@@ -36,6 +36,7 @@ Composition rules (hybrid-design.md §8, non-negotiable):
 import asyncio
 import concurrent.futures
 import copy
+import hashlib
 import json
 import os
 import re
@@ -726,6 +727,41 @@ def detect_external_signal(tool_name, response=None, error=None,
     return None
 
 
+def _value_fingerprint(value):
+    """SHA-256 digest + byte length of a value's canonical
+    byte form — never the value itself. Strings fingerprint
+    their UTF-8 encoding, bytes fingerprint as-is, and every
+    other value fingerprints its sorted-key JSON form (with
+    str() as the fallback for unserialisable values)."""
+    if isinstance(value, str):
+        raw = value.encode("utf-8", errors="replace")
+    elif isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+    else:
+        try:
+            raw = json.dumps(value, sort_keys=True,
+                             default=str).encode("utf-8")
+        except Exception:
+            raw = str(value).encode("utf-8", errors="replace")
+    return {"sha256": hashlib.sha256(raw).hexdigest(),
+            "bytes": len(raw)}
+
+
+def _redact_args(tool_args):
+    """Redaction by construction (P1): the repair-attempt
+    record stores the argument KEYS plus a digest + byte
+    length per value — never a raw value. Tool arguments
+    routinely carry file contents, code and paths, and SZ-4
+    rotation persists journal entries to an append-only
+    archive, so raw values must never enter the journal."""
+    if not isinstance(tool_args, dict):
+        return {"keys": [], "values": {"__value__": _value_fingerprint(tool_args)}}
+    values = {}
+    for key in tool_args:
+        values[str(key)] = _value_fingerprint(tool_args[key])
+    return {"keys": sorted(values), "values": values}
+
+
 def run_repair_if_triggered(agent, tool_name, tool_args=None,
                             response=None, error=None, signal=None,
                             target_dir=None, patcher=None,
@@ -739,8 +775,9 @@ def run_repair_if_triggered(agent, tool_name, tool_args=None,
         the trigger is journalled with its signal and the
         decision "flag off"; no attempt is made;
       - signal present, flag on -> the original failed attempt
-        (tool, arguments, result excerpt) is journalled
-        BEFORE any repair runs, preserved whatever happens;
+        is journalled BEFORE any repair runs, preserved
+        whatever happens — by reference only (tool, argument
+        keys + per-value digests, result digest; P1);
         the repair cycle then runs bounded by
         repair_max_iterations, and every attempt is journalled
         with its triggering signal. A converged cycle upgrades
@@ -774,14 +811,17 @@ def run_repair_if_triggered(agent, tool_name, tool_args=None,
             }, cfg)
             result["reason"] = "flag_off"
             return result
-        try:
-            original_args = copy.deepcopy(tool_args or {})
-        except Exception:
-            original_args = {"unserialisable": str(tool_args)[:200]}
+        # P1: the original attempt is identified by reference
+        # only — argument keys + per-value digest/length, and
+        # a digest + length of the result's string form. Raw
+        # argument values and raw result excerpts never enter
+        # the journal (and therefore never the SZ-4 archive).
+        result_text = _response_text(response)
         original = {
             "tool": tool_name,
-            "args": original_args,
-            "result_excerpt": _response_text(response)[:500] or None,
+            "args": _redact_args(tool_args or {}),
+            "result_digest": (_value_fingerprint(result_text)
+                              if result_text else None),
             "error": (f"{type(error).__name__}: {error}"
                       if error is not None else None),
         }
